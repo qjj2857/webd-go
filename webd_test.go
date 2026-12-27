@@ -7,15 +7,33 @@ import (
 	"io"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
+// makeDirLink creates a directory symlink (or Windows junction, which needs no
+// special privilege) so link-based bypasses can be tested on Windows too.
+func makeDirLink(link, target string) error {
+	err := os.Symlink(target, link)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	if _, jerr := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); jerr != nil {
+		return err
+	}
+	return nil
+}
+
 func TestParsers(t *testing.T) {
 	if parseSize("200K") != 200*1024 || parseSize("2M") != 2*1024*1024 || parseSize("0") != 0 {
 		t.Fatal("parseSize")
+	}
+	if parseSize("200KB") != 200*1024 || parseSize("2MB") != 2<<20 || parseSize("1.5G") != int64(1.5*float64(1<<30)) || parseSize("0B") != 0 {
+		t.Fatal("parseSize with B suffix")
 	}
 	if parsePerm("rlumSD").String() != "rlumSD" || parsePerm("0") != 0 {
 		t.Fatal("parsePerm")
@@ -129,6 +147,9 @@ func TestHTTPFlow(t *testing.T) {
 		t.Fatalf("login: %d %s", lw.Code, lw.Body)
 	}
 	cookie := lw.Result().Cookies()[0]
+	if !cookie.HttpOnly {
+		t.Fatal("session cookie must be HttpOnly")
+	}
 	req = httptest.NewRequest("GET", "/api/list?path=/", nil)
 	req.AddCookie(cookie)
 	lw = httptest.NewRecorder()
@@ -185,11 +206,14 @@ func TestPathSafety(t *testing.T) {
 	outside := t.TempDir()
 	os.WriteFile(filepath.Join(root, "ok.txt"), []byte("ok"), 0644)
 	os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0644)
-	cfg := &Config{Root: root, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM | PermS}}}
+	cfg := &Config{Root: root, Guest: PermR | PermL, Users: []User{
+		{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM | PermS},
+		{Name: "mod", Pass: "pass", Perms: PermR | PermL | PermU | PermM},
+	}}
 	srv := newServer(cfg)
 
 	for _, p := range []string{"/../secret.txt", "/NUC/../../secret.txt", `\..\secret.txt`, ".."} {
-		if _, _, ok := srv.resolve(p); ok {
+		if _, _, code := srv.resolve(p, PermR|PermS); code == 0 {
 			t.Fatalf("resolve(%q) should be rejected", p)
 		}
 	}
@@ -213,13 +237,44 @@ func TestPathSafety(t *testing.T) {
 	if w.Code != 400 {
 		t.Fatalf("upload escape: %d %s", w.Code, w.Body)
 	}
-	// symlink inside root pointing outside must not be readable
-	if err := os.Symlink(outside, filepath.Join(root, "link")); err == nil {
+	// symlink/junction inside root pointing outside must not be readable
+	if err := makeDirLink(filepath.Join(root, "link"), outside); err != nil {
+		t.Logf("symlink escape check skipped (no symlink/junction support): %v", err)
+	} else {
 		req = httptest.NewRequest("GET", "/link/secret.txt", nil)
 		w = httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
 		if w.Code == 200 {
 			t.Fatalf("symlink escape allowed: %s", w.Body)
+		}
+	}
+	// links inside root pointing at .Trash or hidden files must stay private
+	os.MkdirAll(filepath.Join(root, ".Trash", "sub"), 0755)
+	os.WriteFile(filepath.Join(root, ".Trash", "sub", "t.txt"), []byte("trash"), 0644)
+	os.MkdirAll(filepath.Join(root, ".hiddendir"), 0755)
+	os.WriteFile(filepath.Join(root, ".hiddendir", "h.txt"), []byte("hidden"), 0644)
+	for _, tc := range []struct{ link, target, url string }{
+		{"t", ".Trash", "/t/sub/t.txt"},
+		{"pub", ".hiddendir", "/pub/h.txt"},
+	} {
+		if err := makeDirLink(filepath.Join(root, tc.link), filepath.Join(root, tc.target)); err != nil {
+			t.Logf("link %s skipped (no symlink/junction support): %v", tc.link, err)
+			continue
+		}
+		req = httptest.NewRequest("GET", tc.url, nil)
+		req.SetBasicAuth("mod", "pass") // m user without S
+		w = httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code == 200 {
+			t.Fatalf("link %s to %s allowed: %s", tc.link, tc.target, w.Body)
+		}
+		// zip must not pull private content through the link either
+		zreq := httptest.NewRequest("POST", "/api/zip", strings.NewReader(`{"paths":["/`+tc.link+`"]}`))
+		zreq.SetBasicAuth("mod", "pass")
+		zw := httptest.NewRecorder()
+		srv.ServeHTTP(zw, zreq)
+		if zw.Code == 200 {
+			t.Fatalf("zip through link %s allowed", tc.link)
 		}
 	}
 }
@@ -478,5 +533,206 @@ func TestImageTypes(t *testing.T) {
 		if got := contentTypeOf(name); got != ct {
 			t.Fatalf("%s: got %q want %q", name, got, ct)
 		}
+	}
+}
+
+func TestHiddenOpsAndLinks(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, ".env"), []byte("secret"), 0644)
+	os.MkdirAll(filepath.Join(root, ".Trash"), 0755)
+	os.MkdirAll(filepath.Join(root, "sub"), 0755)
+	os.WriteFile(filepath.Join(root, "sub", ".key"), []byte("k"), 0644)
+	cfg := &Config{Root: root, Guest: PermR, Users: []User{
+		{Name: "mod", Pass: "pass", Perms: PermR | PermL | PermU | PermM},
+		{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM | PermS},
+	}}
+	srv := newServer(cfg)
+	do := func(method, target, user, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if user != "" {
+			req.SetBasicAuth(user, "pass")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	// m permission without S must not be able to rename or delete hidden files
+	if w := do("POST", "/.env?rename", "mod", "/env.txt"); w.Code != 404 {
+		t.Fatalf("rename hidden source: %d %s", w.Code, w.Body)
+	}
+	if w := do("POST", "/.env?delete", "mod", ""); w.Code != 404 {
+		t.Fatalf("delete hidden source: %d %s", w.Code, w.Body)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, ".env")); err != nil || string(b) != "secret" {
+		t.Fatalf("hidden file was touched: %v %q", err, b)
+	}
+	// hidden source is protected in subdirectories too
+	if w := do("POST", "/sub/.key?delete", "mod", ""); w.Code != 404 {
+		t.Fatalf("delete nested hidden: %d %s", w.Code, w.Body)
+	}
+	// S user can still manage hidden files
+	if w := do("POST", "/sub/.key?rename", "admin", "/sub/key.txt"); w.Code != 200 {
+		t.Fatalf("S user rename hidden: %d %s", w.Code, w.Body)
+	}
+	// links pointing at .Trash must not be usable even by a user with S
+	if err := makeDirLink(filepath.Join(root, "trashlink"), filepath.Join(root, ".Trash")); err == nil {
+		os.WriteFile(filepath.Join(root, ".Trash", "leak.txt"), []byte("L"), 0644)
+		if w := do("GET", "/trashlink/leak.txt", "admin", ""); w.Code == 200 {
+			t.Fatalf("trash link readable: %s", w.Body)
+		}
+		if w := do("POST", "/trashlink/leak.txt?delete", "admin", ""); w.Code == 200 {
+			t.Fatalf("trash link deletable: %s", w.Body)
+		}
+	} else {
+		t.Logf("trash link check skipped (no symlink/junction support): %v", err)
+	}
+	// zip walk must skip links pointing at hidden/private paths
+	os.MkdirAll(filepath.Join(root, ".hiddendir"), 0755)
+	os.WriteFile(filepath.Join(root, ".hiddendir", "x.txt"), []byte("H"), 0644)
+	if err := makeDirLink(filepath.Join(root, "sub", "db"), filepath.Join(root, ".hiddendir")); err == nil {
+		w := do("POST", "/api/zip", "mod", `{"paths":["/sub"]}`)
+		if w.Code != 200 {
+			t.Fatalf("zip root: %d %s", w.Code, w.Body)
+		}
+		zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range zr.File {
+			if strings.Contains(f.Name, "db") || strings.Contains(f.Name, ".hiddendir") || strings.Contains(f.Name, ".key") {
+				t.Fatalf("private entry in zip: %s", f.Name)
+			}
+		}
+	} else {
+		t.Logf("zip link check skipped (no symlink/junction support): %v", err)
+	}
+}
+
+func TestBasicAuthNoBanAndGuestWget(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "file.txt"), []byte("hello wget"), 0644)
+	confPath := filepath.Join(t.TempDir(), "webd.conf")
+	os.WriteFile(confPath, []byte("Webd.User rl admin secret\n"), 0644)
+	cfg := &Config{Root: root, Path: confPath, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "secret", Perms: PermR | PermL | PermU}}}
+	srv := newServer(cfg)
+	do := func(method, target, user, pass string, hdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	// wget style anonymous requests (no credentials at all) must work
+	if w := do("GET", "/file.txt", "", "", nil); w.Code != 200 || w.Body.String() != "hello wget" {
+		t.Fatalf("anonymous download: %d %q", w.Code, w.Body)
+	}
+	if w := do("HEAD", "/file.txt", "", "", nil); w.Code != 200 {
+		t.Fatalf("anonymous HEAD: %d", w.Code)
+	}
+	if w := do("GET", "/file.txt", "", "", map[string]string{"Range": "bytes=0-4"}); w.Code != 206 || w.Body.String() != "hello" {
+		t.Fatalf("anonymous range: %d %q", w.Code, w.Body)
+	}
+	if w := do("GET", "/api/list?path=/", "", "", nil); w.Code != 403 {
+		t.Fatalf("anonymous list: %d", w.Code)
+	}
+	// wrong Basic credentials must never count toward the login ban
+	for i := 0; i < 5; i++ {
+		if w := do("GET", "/file.txt", "admin", "wrong", nil); w.Code == 200 {
+			t.Fatalf("wrong basic #%d succeeded", i+1)
+		}
+	}
+	if srv.isBanned("192.0.2.1") {
+		t.Fatal("wrong basic credentials banned the IP")
+	}
+	if b, _ := os.ReadFile(confPath); strings.Contains(string(b), "Webd.Ban") {
+		t.Fatalf("ban written after basic failures:\n%s", b)
+	}
+	if w := do("GET", "/file.txt", "", "", nil); w.Code != 200 {
+		t.Fatalf("anonymous download after basic failures: %d", w.Code)
+	}
+	// stale web-login failures outside the window reset instead of banning
+	srv2 := newServer(cfg)
+	srv2.fails["192.0.2.1"] = failRec{n: 2, at: time.Now().Add(-loginFailWindow - time.Minute)}
+	if srv2.recordFail("192.0.2.1") {
+		t.Fatal("stale failures should not ban")
+	}
+	// 3 web-login failures within the window still ban
+	login := func(pass string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/login", strings.NewReader("user=admin&pass="+pass))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	for i := 0; i < 2; i++ {
+		if w := login("bad"); w.Code != 401 {
+			t.Fatalf("login fail #%d: %d %s", i+1, w.Code, w.Body)
+		}
+	}
+	if w := login("bad"); w.Code != 403 || !srv.isBanned("192.0.2.1") {
+		t.Fatalf("3rd login fail should ban: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestAccessURLs(t *testing.T) {
+	c := &Config{Listen: []string{"127.0.0.1:9212"}}
+	if got := accessURLs(c); len(got) != 1 || got[0] != "http://127.0.0.1:9212/" {
+		t.Fatalf("loopback urls: %v", got)
+	}
+	if got := lanIPFor(c); got != "127.0.0.1" {
+		t.Fatalf("loopback lanIPFor: %s", got)
+	}
+	c = &Config{Listen: []string{"192.168.50.7:9212"}}
+	if got := accessURLs(c); len(got) == 0 || got[0] != "http://192.168.50.7:9212/" {
+		t.Fatalf("fixed ip urls: %v", got)
+	}
+	if got := lanIPFor(c); got != "192.168.50.7" {
+		t.Fatalf("fixed ip lanIPFor: %s", got)
+	}
+	c = &Config{Listen: []string{"9212"}}
+	got := accessURLs(c)
+	if len(got) < 1 || got[len(got)-1] != "http://127.0.0.1:9212/" {
+		t.Fatalf("wildcard urls: %v", got)
+	}
+}
+
+func TestOriginAndUnknownAPI(t *testing.T) {
+	root := t.TempDir()
+	cfg := &Config{Root: root, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
+	srv := newServer(cfg)
+	do := func(method, target, origin string, auth bool, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if auth {
+			req.SetBasicAuth("admin", "pass")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	// cross-site browser POST/PUT is rejected
+	if w := do("PUT", "/evil.txt", "http://evil.example", true, "x"); w.Code != 403 {
+		t.Fatalf("cross-origin PUT: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(root, "evil.txt")); err == nil {
+		t.Fatal("cross-origin upload created a file")
+	}
+	// same-origin browser request (host example.com) and curl/wget (no Origin) work
+	if w := do("PUT", "/ok.txt", "http://example.com", true, "ok"); w.Code != 200 {
+		t.Fatalf("same-origin PUT: %d %s", w.Code, w.Body)
+	}
+	if w := do("PUT", "/ok2.txt", "", true, "ok"); w.Code != 200 {
+		t.Fatalf("no-origin PUT: %d %s", w.Code, w.Body)
+	}
+	// unknown /api POST returns 404 instead of being treated as an upload
+	if w := do("POST", "/api/unknown", "", false, ""); w.Code != 404 {
+		t.Fatalf("unknown api: %d %s", w.Code, w.Body)
 	}
 }

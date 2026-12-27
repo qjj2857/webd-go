@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -100,6 +101,13 @@ type session struct {
 	exp   time.Time
 }
 
+type failRec struct {
+	n  int
+	at time.Time
+}
+
+const loginFailWindow = 10 * time.Minute
+
 type Server struct {
 	cfg      *Config
 	root     string
@@ -109,7 +117,7 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[string]session
 	bans     map[string]time.Time
-	fails    map[string]int
+	fails    map[string]failRec
 }
 
 func newServer(cfg *Config) *Server {
@@ -120,7 +128,7 @@ func newServer(cfg *Config) *Server {
 		stats:    newTracker(),
 		sessions: map[string]session{},
 		bans:     map[string]time.Time{},
-		fails:    map[string]int{},
+		fails:    map[string]failRec{},
 	}
 	s.rootReal = cfg.Root
 	if rp, err := filepath.EvalSymlinks(cfg.Root); err == nil {
@@ -162,16 +170,30 @@ func (s *Server) isBanned(ip string) bool {
 func (s *Server) recordFail(ip string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if until, ok := s.bans[ip]; ok && time.Now().Before(until) {
+	now := time.Now()
+	if until, ok := s.bans[ip]; ok && now.Before(until) {
 		return true
 	}
-	s.fails[ip]++
-	if s.fails[ip] >= 3 {
-		s.bans[ip] = time.Now().Add(time.Hour)
+	f := s.fails[ip]
+	if now.Sub(f.at) > loginFailWindow {
+		f = failRec{}
+	}
+	f.n++
+	f.at = now
+	if f.n >= 3 {
+		s.bans[ip] = now.Add(time.Hour)
 		delete(s.fails, ip)
 		s.saveBansLocked()
 		dlog("ban ip %s for 1 hour (3 failed attempts)", ip)
 		return true
+	}
+	s.fails[ip] = f
+	if len(s.fails) > 64 {
+		for k, v := range s.fails {
+			if now.Sub(v.at) > loginFailWindow {
+				delete(s.fails, k)
+			}
+		}
 	}
 	return false
 }
@@ -183,11 +205,16 @@ func (s *Server) clearFail(ip string) {
 }
 
 // saveBansLocked rewrites the config file, replacing all Webd.Ban lines with the active bans.
+// It writes a temp file first and renames it over the config to avoid truncating the config.
 func (s *Server) saveBansLocked() {
 	if s.cfg.Path == "" {
 		return
 	}
-	data, _ := os.ReadFile(s.cfg.Path)
+	data, err := os.ReadFile(s.cfg.Path)
+	if err != nil && !os.IsNotExist(err) {
+		dlog("save bans: read %s: %v", s.cfg.Path, err)
+		return
+	}
 	var out []string
 	for _, ln := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ln)), "webd.ban") {
@@ -203,7 +230,15 @@ func (s *Server) saveBansLocked() {
 	for _, ip := range ips {
 		out = append(out, fmt.Sprintf("Webd.Ban %s %d", ip, s.bans[ip].Unix()))
 	}
-	_ = os.WriteFile(s.cfg.Path, []byte(strings.Join(out, "\n")+"\n"), 0644)
+	tmp := s.cfg.Path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strings.Join(out, "\n")+"\n"), 0644); err != nil {
+		dlog("save bans: write %s: %v", tmp, err)
+		return
+	}
+	if err := os.Rename(tmp, s.cfg.Path); err != nil {
+		dlog("save bans: rename %s: %v", s.cfg.Path, err)
+		_ = os.Remove(tmp)
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +257,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.isBanned(clientIP(r)) {
 		dlog("reject banned ip %s", clientIP(r))
 		httpErr(w, 403, "too many failed login attempts, IP banned for 1 hour")
+		return
+	}
+	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && !sameOrigin(r) {
+		dlog("reject cross-origin %s %s from %s", r.Method, r.URL.RequestURI(), r.Header.Get("Origin"))
+		httpErr(w, 403, "cross-origin request denied")
 		return
 	}
 	p := r.URL.Path
@@ -263,11 +303,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write(qrJS)
 		return
 	case "/api/lanip":
-		writeJSON(w, 200, map[string]string{"ip": localIP()})
+		writeJSON(w, 200, map[string]string{"ip": lanIPFor(s.cfg)})
 		return
 	}
 
 	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		if strings.HasPrefix(p, "/api/") {
+			httpErr(w, 404, "not found")
+			return
+		}
 		q := r.URL.Query()
 		if r.Method == http.MethodPost && (q.Has("mkdir") || q.Has("rename") || q.Has("delete")) {
 			s.handleOps(w, r)
@@ -283,15 +327,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }
 
+func sameOrigin(r *http.Request) bool {
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return true
+	}
+	u, err := url.Parse(o)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func passEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
 func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
 	if name, pass, ok := r.BasicAuth(); ok {
 		for _, u := range s.cfg.Users {
-			if u.Name == name && u.Pass == pass {
+			if u.Name == name && passEqual(u.Pass, pass) {
 				s.clearFail(clientIP(r))
 				return u.Perms, name, true, false
 			}
 		}
-		s.recordFail(clientIP(r))
+		// Wrong Basic credentials are rejected but never count toward the login
+		// ban, otherwise a stale device/script with old credentials could lock
+		// out the whole NAT/IP.
 		dlog("basic auth failed: user=%q ip=%s", name, clientIP(r))
 		return 0, "", false, true
 	}
@@ -323,6 +385,21 @@ func httpErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
+// internalErr logs the real error and returns a generic message so local paths
+// and OS details never leak to clients.
+func internalErr(w http.ResponseWriter, op string, err error) {
+	dlog("%s: %v", op, err)
+	httpErr(w, 500, "internal error")
+}
+
+func httpPathErr(w http.ResponseWriter, code int) {
+	if code == http.StatusNotFound {
+		httpErr(w, code, "not found")
+		return
+	}
+	httpErr(w, code, "bad path")
+}
+
 // cleanTempUploads removes leftover ".webd-upload-*" files from uploads interrupted by a crash.
 func cleanTempUploads(root string) int {
 	n := 0
@@ -347,56 +424,102 @@ func cleanTempUploads(root string) int {
 }
 
 // resolve maps a URL path to a clean relative path and an absolute local path,
-// rejecting traversal (".."), absolute/Windows drive paths and symlink escapes.
-func (s *Server) resolve(p string) (rel, full string, ok bool) {
+// rejecting traversal (".."), absolute/Windows drive paths, ".Trash", hidden
+// files without S permission, and symlink/junction escapes or links that point
+// at private paths inside the root. The returned code is 0 when allowed, or an
+// HTTP status (400 bad path, 404 private path).
+func (s *Server) resolve(p string, perm Perm) (rel, full string, code int) {
 	if runtime.GOOS == "windows" {
 		p = strings.ReplaceAll(p, "\\", "/")
 	}
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
 			dlog("reject path %q: contains '..'", p)
-			return "", "", false
+			return "", "", 400
 		}
 		if runtime.GOOS == "windows" && strings.Contains(seg, ":") {
 			dlog("reject path %q: drive/colon segment", p)
-			return "", "", false
+			return "", "", 400
 		}
 	}
 	clean := path.Clean("/" + strings.TrimPrefix(p, "/"))
 	rel = strings.TrimPrefix(clean, "/")
-	if isTrash(rel) {
-		dlog("reject path %q: trash is private", p)
-		return "", "", false
+	if runtime.GOOS == "windows" && rel != "" {
+		for _, seg := range strings.Split(rel, "/") {
+			if !validWinName(seg) {
+				dlog("reject path %q: invalid Windows name %q", p, seg)
+				return "", "", 400
+			}
+		}
 	}
 	full = filepath.Join(s.root, filepath.FromSlash(rel))
 	r, err := filepath.Rel(s.root, full)
 	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(os.PathSeparator)) || filepath.IsAbs(r) {
 		dlog("reject path %q: escapes root", p)
-		return "", "", false
+		return "", "", 400
 	}
-	if !withinReal(s.rootReal, full) {
+	rr, ok := realRel(s.rootReal, full)
+	if !ok {
 		dlog("reject path %q: symlink escapes root", p)
-		return "", "", false
+		return "", "", 400
 	}
-	return rel, full, true
+	// .Trash and dot-files are private no matter how they are reached
+	// (direct URL, symlink or directory junction inside the root).
+	if isTrash(rel) || isTrash(rr) {
+		dlog("reject path %q: trash is private", p)
+		return "", "", 400
+	}
+	if (hiddenPath(rel) || hiddenPath(rr)) && !perm.Has(PermS) {
+		dlog("reject path %q: hidden path", p)
+		return "", "", 404
+	}
+	return rel, full, 0
 }
 
-// withinReal checks that full stays inside rootReal even through existing symlinks.
-func withinReal(rootReal, full string) bool {
+// validWinName rejects Windows device names and names ending with a dot or space.
+func validWinName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return true
+	}
+	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case '<', '>', '"', '|', '?', '*':
+			return false
+		}
+	}
+	base := strings.ToUpper(name)
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch base {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return false
+	}
+	return true
+}
+
+// realRel resolves existing symlinks/junctions in full and returns the path
+// relative to rootReal (slash separated), reporting false if it escapes root.
+func realRel(rootReal, full string) (string, bool) {
 	p := full
 	var rest []string
 	for {
 		if _, err := os.Lstat(p); err == nil {
 			rp, err := filepath.EvalSymlinks(p)
 			if err != nil {
-				return false
+				return "", false
 			}
 			p = rp
 			break
 		}
 		parent := filepath.Dir(p)
 		if parent == p {
-			return false
+			return "", false
 		}
 		rest = append([]string{filepath.Base(p)}, rest...)
 		p = parent
@@ -404,9 +527,9 @@ func withinReal(rootReal, full string) bool {
 	real := filepath.Join(append([]string{p}, rest...)...)
 	r, err := filepath.Rel(rootReal, real)
 	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(os.PathSeparator)) || filepath.IsAbs(r) {
-		return false
+		return "", false
 	}
-	return true
+	return filepath.ToSlash(r), true
 }
 
 type listEntry struct {
@@ -423,17 +546,13 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if qp == "" {
 		qp = "/"
 	}
-	rel, full, ok := s.resolve(qp)
-	if !ok {
-		httpErr(w, 400, "bad path")
+	rel, full, code := s.resolve(qp, perm)
+	if code != 0 {
+		httpPathErr(w, code)
 		return
 	}
 	if !perm.Has(PermL) {
 		writeJSON(w, 403, map[string]any{"error": "no list permission", "perms": perm.String(), "user": user, "logged": logged})
-		return
-	}
-	if hiddenPath(rel) && !perm.Has(PermS) {
-		httpErr(w, 404, "not found")
 		return
 	}
 	st, err := os.Stat(full)
@@ -443,7 +562,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	des, err := os.ReadDir(full)
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		internalErr(w, "list "+rel, err)
 		return
 	}
 	entries := make([]listEntry, 0, len(des))
@@ -488,12 +607,8 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	perm, user, _, _ := s.auth(r)
-	rel, full, ok := s.resolve(r.URL.Path)
-	if !ok || rel == "" {
-		http.NotFound(w, r)
-		return
-	}
-	if hiddenPath(rel) && !perm.Has(PermS) {
+	rel, full, code := s.resolve(r.URL.Path, perm)
+	if code != 0 || rel == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -548,7 +663,7 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full st
 	}
 	data, err := os.ReadFile(full)
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		internalErr(w, "read "+rel, err)
 		return
 	}
 	text, enc, ok := decodeText(data, r.URL.Query().Get("enc"))
@@ -572,13 +687,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "upload path must include a file name")
 		return
 	}
-	rel, full, ok := s.resolve(r.URL.Path)
-	if !ok || rel == "" {
-		httpErr(w, 400, "bad path")
+	rel, full, code := s.resolve(r.URL.Path, perm)
+	if code != 0 {
+		httpPathErr(w, code)
 		return
 	}
-	if hiddenPath(rel) && !perm.Has(PermS) {
-		httpErr(w, 403, "hidden path")
+	if rel == "" {
+		httpErr(w, 400, "bad path")
 		return
 	}
 	dir := filepath.Dir(full)
@@ -622,9 +737,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if offset > 0 {
+		if st, err := os.Stat(full); err != nil || offset > st.Size() {
+			httpErr(w, 400, "bad resume offset")
+			return
+		}
 		f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE, 0644)
 		if err != nil {
-			httpErr(w, 500, err.Error())
+			internalErr(w, "open upload target "+rel, err)
 			return
 		}
 		if _, err = f.Seek(offset, io.SeekStart); err == nil {
@@ -639,13 +758,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			err = cerr
 		}
 		if err != nil {
-			httpErr(w, 500, err.Error())
+			internalErr(w, "resume upload "+rel, err)
 			return
 		}
 	} else {
 		tmp, err := os.CreateTemp(dir, ".webd-upload-*")
 		if err != nil {
-			httpErr(w, 500, err.Error())
+			internalErr(w, "create upload temp "+rel, err)
 			return
 		}
 		_, err = io.Copy(tmp, body)
@@ -661,7 +780,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			os.Remove(tmp.Name())
-			httpErr(w, 500, err.Error())
+			internalErr(w, "finish upload "+rel, err)
 			return
 		}
 	}
@@ -707,13 +826,13 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	var items []item
 	seen := map[string]bool{}
 	for _, p := range req.Paths {
-		rel, full, ok := s.resolve(p)
-		if !ok || rel == "" {
-			httpErr(w, 400, "bad path")
+		rel, full, code := s.resolve(p, perm)
+		if code != 0 {
+			httpPathErr(w, code)
 			return
 		}
-		if hiddenPath(rel) && !perm.Has(PermS) {
-			httpErr(w, 404, "not found")
+		if rel == "" {
+			httpErr(w, 400, "bad path")
 			return
 		}
 		if _, err := os.Stat(full); err != nil {
@@ -761,7 +880,8 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 			if rp != "" {
 				rel = path.Join(it.rel, rp)
 			}
-			if isTrash(rel) || (hiddenPath(rel) && !perm.Has(PermS)) || !withinReal(s.rootReal, p) {
+			rr, inRoot := realRel(s.rootReal, p)
+			if !inRoot || isTrash(rel) || isTrash(rr) || ((hiddenPath(rel) || hiddenPath(rr)) && !perm.Has(PermS)) {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -809,23 +929,23 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	rel, full, ok := s.resolve(r.URL.Path)
-	if !ok || rel == "" {
+	rel, full, code := s.resolve(r.URL.Path, perm)
+	if code != 0 {
+		httpPathErr(w, code)
+		return
+	}
+	if rel == "" {
 		httpErr(w, 400, "bad path")
 		return
 	}
 	switch {
 	case q.Has("mkdir"):
-		if hiddenPath(rel) && !perm.Has(PermS) {
-			httpErr(w, 403, "hidden path")
-			return
-		}
 		if _, err := os.Stat(full); err == nil {
 			httpErr(w, 409, "already exists")
 			return
 		}
 		if err := os.Mkdir(full, 0755); err != nil {
-			httpErr(w, 500, err.Error())
+			internalErr(w, "mkdir "+rel, err)
 			return
 		}
 		dlog("mkdir %s ip=%s", rel, clientIP(r))
@@ -846,17 +966,17 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			parent := path.Dir("/" + rel)
 			dst = strings.TrimSuffix(parent, "/") + "/" + dst
 		}
-		drel, dfull, ok := s.resolve(dst)
-		if !ok || drel == "" {
+		drel, dfull, code := s.resolve(dst, perm)
+		if code != 0 {
+			httpPathErr(w, code)
+			return
+		}
+		if drel == "" {
 			httpErr(w, 400, "bad destination")
 			return
 		}
 		if drel == rel {
 			w.WriteHeader(200)
-			return
-		}
-		if hiddenPath(drel) && !perm.Has(PermS) {
-			httpErr(w, 403, "hidden destination")
 			return
 		}
 		if _, err := os.Stat(dfull); err == nil {
@@ -868,7 +988,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := os.Rename(full, dfull); err != nil {
-			httpErr(w, 500, err.Error())
+			internalErr(w, "rename "+rel+" -> "+drel, err)
 			return
 		}
 		dlog("rename %s -> %s ip=%s", rel, drel, clientIP(r))
@@ -886,7 +1006,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 		}
 		trashDir := filepath.Join(s.root, ".Trash", filepath.FromSlash(parentRel))
 		if err := os.MkdirAll(trashDir, 0755); err != nil {
-			httpErr(w, 500, err.Error())
+			internalErr(w, "trash dir "+parentRel, err)
 			return
 		}
 		base := path.Base(rel)
@@ -901,7 +1021,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			ts++
 		}
 		if err := os.Rename(full, dest); err != nil {
-			httpErr(w, 500, err.Error())
+			internalErr(w, "trash "+rel, err)
 			return
 		}
 		trashRel := path.Join("/.Trash", parentRel, destBase)
@@ -910,10 +1030,12 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func randomToken() string {
+func randomToken() (string, error) {
 	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -921,9 +1043,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	user, pass := r.PostFormValue("user"), r.PostFormValue("pass")
 	for _, u := range s.cfg.Users {
-		if u.Name == user && u.Pass == pass {
+		if u.Name == user && passEqual(u.Pass, pass) {
 			s.clearFail(ip)
-			tok := randomToken()
+			tok, err := randomToken()
+			if err != nil {
+				internalErr(w, "generate session token", err)
+				return
+			}
 			now := time.Now()
 			s.mu.Lock()
 			for k, v := range s.sessions {
@@ -933,7 +1059,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 			s.sessions[tok] = session{user: u.Name, perms: u.Perms, exp: now.Add(7 * 24 * time.Hour)}
 			s.mu.Unlock()
-			http.SetCookie(w, &http.Cookie{Name: "u", Value: tok, Path: "/", MaxAge: 7 * 24 * 3600, SameSite: http.SameSiteLaxMode})
+			http.SetCookie(w, &http.Cookie{Name: "u", Value: tok, Path: "/", MaxAge: 7 * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 			dlog("login ok user=%s perms=%s ip=%s", u.Name, u.Perms, ip)
 			writeJSON(w, 200, map[string]any{"user": u.Name, "perms": u.Perms.String()})
 			return
@@ -953,7 +1079,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		delete(s.sessions, c.Value)
 		s.mu.Unlock()
 	}
-	http.SetCookie(w, &http.Cookie{Name: "u", Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: "u", Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
 	writeJSON(w, 200, map[string]string{"ok": "1"})
 }
 
@@ -965,7 +1091,7 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	}
 	png, err := qrcode.Encode(u, qrcode.Medium, 512)
 	if err != nil {
-		httpErr(w, 500, err.Error())
+		internalErr(w, "qr encode", err)
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
@@ -1003,11 +1129,55 @@ func localIP() string {
 
 func accessURLs(cfg *Config) []string {
 	port := cfg.listenPort()
-	ip := localIP()
-	lan := "http://" + net.JoinHostPort(ip, port) + "/"
 	local := "http://127.0.0.1:" + port + "/"
-	if lan == local {
+	var hosts []string
+	loopbackOnly := true
+	for _, spec := range cfg.Listen {
+		host, _, err := net.SplitHostPort(normalizeListen(spec))
+		if err != nil {
+			host = ""
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			loopbackOnly = false
+			hosts = append(hosts, localIP())
+		} else if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			// loopback-only listener: not reachable from other devices
+		} else {
+			loopbackOnly = false
+			hosts = append(hosts, host)
+		}
+	}
+	if loopbackOnly {
 		return []string{local}
 	}
-	return []string{lan, local}
+	seen := map[string]bool{local: true}
+	out := make([]string, 0, len(hosts)+1)
+	for _, h := range hosts {
+		u := "http://" + net.JoinHostPort(h, port) + "/"
+		if !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return append(out, local)
+}
+
+// lanIPFor returns the address to show in QR codes / /api/lanip, honoring the
+// configured listen addresses (loopback-only servers stay on 127.0.0.1).
+func lanIPFor(cfg *Config) string {
+	wildcard := false
+	for _, spec := range cfg.Listen {
+		host, _, err := net.SplitHostPort(normalizeListen(spec))
+		if err != nil || host == "" || host == "0.0.0.0" || host == "::" {
+			wildcard = true
+			continue
+		}
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return host
+		}
+	}
+	if wildcard {
+		return localIP()
+	}
+	return "127.0.0.1"
 }

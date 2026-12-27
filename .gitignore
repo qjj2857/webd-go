@@ -1,0 +1,5 @@
+# runtime/config files that may contain local paths or credentials
+webd.conf
+webd.log
+*.exe
+dist/

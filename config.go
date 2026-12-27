@@ -91,8 +91,9 @@ type Config struct {
 	Bans         map[string]int64
 }
 
+// parseSize parses sizes like "2M", "200KB", "1.5G"; an optional trailing B is accepted.
 func parseSize(s string) int64 {
-	s = strings.TrimSpace(strings.ToUpper(s))
+	s = strings.TrimSuffix(strings.TrimSpace(strings.ToUpper(s)), "B")
 	if s == "" || s == "0" {
 		return 0
 	}
@@ -104,10 +105,7 @@ func parseSize(s string) int64 {
 		mult, s = 1<<20, strings.TrimSuffix(s, "M")
 	case strings.HasSuffix(s, "G"):
 		mult, s = 1<<30, strings.TrimSuffix(s, "G")
-	case strings.HasSuffix(s, "B"):
-		s = strings.TrimSuffix(s, "B")
 	}
-	s = strings.TrimSuffix(s, "B")
 	if n, err := strconv.ParseFloat(s, 64); err == nil && n > 0 {
 		return int64(n * float64(mult))
 	}
@@ -211,6 +209,8 @@ func parseBool(s string) bool {
 	return false
 }
 
+var errHelp = errors.New("help requested")
+
 type multiFlag []string
 
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
@@ -223,18 +223,24 @@ func loadConfig() (*Config, error) {
 	}
 	fs := flag.NewFlagSet("webd-go", flag.ContinueOnError)
 	var confPath, root, guest, browser string
-	var hide, debug bool
+	var hide, debug, showHelp bool
 	var listens, users multiFlag
 	fs.StringVar(&confPath, "c", "", "config file path")
 	fs.StringVar(&root, "w", "", "web root directory")
 	fs.StringVar(&guest, "g", "", "guest permissions, 0 to disable")
 	fs.StringVar(&browser, "B", "", "browser path")
-	fs.BoolVar(&hide, "h", false, "hide window and tray icon")
+	fs.BoolVar(&hide, "h", false, "hide window and tray icon (kept for webd compatibility)")
 	fs.BoolVar(&debug, "debug", false, "enable debug logging")
+	fs.BoolVar(&showHelp, "help", false, "show this help and exit")
 	fs.Var(&listens, "l", "listen address, repeatable")
 	fs.Var(&users, "u", "perms:user:pass, repeatable")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return nil, err
+	}
+	if showHelp {
+		fs.SetOutput(os.Stdout)
+		fs.Usage()
+		return nil, errHelp
 	}
 
 	// Configuration file: explicit -c, otherwise ./webd.conf or /etc/webd.conf.

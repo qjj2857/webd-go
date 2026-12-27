@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -18,6 +19,9 @@ func fatal(err error) {
 func main() {
 	cfg, err := loadConfig()
 	if err != nil {
+		if errors.Is(err, errHelp) {
+			os.Exit(0)
+		}
 		fatal(err)
 	}
 	initDebug(cfg)

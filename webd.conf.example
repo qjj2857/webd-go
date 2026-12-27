@@ -20,9 +20,9 @@ Webd.Guest rl
 # 登录失败封禁记录由程序自动维护，请勿手工添加；用户名密码连续输错 3 次会封禁该 IP 1 小时
 # Webd.Ban 192.168.1.100 1798345678
 
-# 下载限速（上传不限速），单位 K/M/G，0 或不写为不限速
-# Webd.MaxSpeed 2M        # 整个服务总下载速度
-# Webd.MaxConnSpeed 200K  # 单个连接/单个 wget 最大速度（每个 wget 独立限速）
+# 下载限速（上传不限速），单位 K/M/G（1024 进制，可带 B，如 200K、200KB、2M、2MB），0 或不写为不限速
+# Webd.MaxSpeed 2MB        # 整个服务总下载速度
+# Webd.MaxConnSpeed 200KB  # 单个连接/单个 wget 最大速度（每个 wget 独立限速）
 
 # 隐藏窗口和托盘图标（仅 Windows，后台运行）
 # Webd.Hide
