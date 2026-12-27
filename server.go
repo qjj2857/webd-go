@@ -458,8 +458,20 @@ func hostListed(hostport string, extraHosts []string) bool {
 		return false
 	}
 	for _, h := range extraHosts {
-		if hostOnly(h) == host {
+		p := hostOnly(h)
+		if p == "" {
+			continue
+		}
+		if p == host {
 			return true
+		}
+		// "*.example.com" trusts any subdomain of example.com, but not the
+		// apex itself and not lookalikes such as example.com.evil.com.
+		if strings.HasPrefix(p, "*.") {
+			suffix := p[1:] // ".example.com"
+			if len(suffix) > 1 && strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+				return true
+			}
 		}
 	}
 	return false

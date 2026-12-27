@@ -27,8 +27,12 @@ Webd.Guest rl
 # 外网通过域名（DDNS、反向代理等）访问时，浏览器写操作（上传/删除/登录）会被
 # DNS rebinding 防护拒绝并提示 cross-origin request denied；在这里列出允许的域名
 # （可写多条，或逗号分隔）。直接用 IP 或 localhost 访问无需配置。
+# 支持通配子域名：Webd.Host *.example.com 信任 a.example.com 等任意子域名
+# （不包含 example.com 本身；只对自己可控的域名使用通配，像 *.ddns.net
+#  这类公共域名不能通配，否则任何人的子域名都会被当成可信）
 # Webd.Host nas.example.com
 # Webd.Host a.example.com,b.example.com
+# Webd.Host *.example.com
 
 # 隐藏窗口和托盘图标（仅 Windows，后台运行）
 # Webd.Hide

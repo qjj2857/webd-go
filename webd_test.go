@@ -1221,6 +1221,33 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 			t.Fatalf("untrusted origin=%s host=%s: %d %s", tc[0], tc[1], w.Code, w.Body)
 		}
 	}
+	// wildcard trusted host: *.example.com matches subdomains only
+	cfgW := &Config{Root: root, Guest: PermR | PermL, Hosts: []string{"*.example.com"},
+		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
+	srvW := newServer(cfgW)
+	doW := func(origin, host string) int {
+		req := httptest.NewRequest("PUT", "/w.txt", strings.NewReader("ok"))
+		req.Host = host
+		req.Header.Set("Origin", origin)
+		req.SetBasicAuth("admin", "pass")
+		w := httptest.NewRecorder()
+		srvW.ServeHTTP(w, req)
+		return w.Code
+	}
+	for _, hp := range []string{"a.example.com", "a.b.example.com:9212"} {
+		if c := doW("http://"+hp, hp); c != 200 {
+			t.Fatalf("wildcard subdomain %s: %d", hp, c)
+		}
+	}
+	for _, hp := range []string{"example.com", "badexample.com", "a.example.com.evil.com", "aexample.com"} {
+		if c := doW("http://"+hp, hp); c != 403 {
+			t.Fatalf("wildcard should not trust %s: %d", hp, c)
+		}
+	}
+	// reverse proxy: Origin on a trusted wildcard subdomain, Host rewritten
+	if c := doW("https://a.example.com", "127.0.0.1:9212"); c != 200 {
+		t.Fatalf("wildcard proxy origin: %d", c)
+	}
 	// config file parsing of Webd.Host (repeatable and comma separated)
 	conf := filepath.Join(root, "hosts.conf")
 	if err := os.WriteFile(conf, []byte("Webd.Host a.example.com\nWebd.Host b.example.com:8080, c.example.com\n"), 0644); err != nil {

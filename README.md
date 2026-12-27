@@ -45,7 +45,7 @@
 - 删除的文件/文件夹移入根目录 `.Trash`，保留原目录层级；`.Trash` 对网页/HTTP 永久隐藏且不可访问（即使有 `S` 权限）；没有 `S` 权限时不能重命名/删除/移动隐藏文件
 - 登录失败封禁（有意如此的设计）：同一 IP 10 分钟内输错网页密码 3 次，或错误 Basic Auth 凭据累计 30 次，封禁 1 小时；封禁记录原子写入配置文件，重启后仍生效，到期自动移除。**不带任何凭据的匿名 `wget`/`curl` 下载不计失败次数、也不会被当作失败登录拒绝**；只有封禁生效后该 IP 的所有请求（含匿名下载）才返回 403
 - 会话 Cookie 设置 `HttpOnly`；写操作拒绝浏览器跨站请求并防 DNS rebinding（带 `Origin` 时必须与 `Host` 同源，且 `Host` 只能是 IP 字面量、`localhost`、本机主机名，或用 `Webd.Host` 显式信任的域名；`curl`/`wget` 不带 `Origin` 不受影响）；服务器内部错误只返回统一提示，真实错误写入 `webd.log`
-- 外网通过域名（DDNS、反向代理等）访问时，浏览器写操作（上传、新建目录、重命名、删除、登录）会返回 `cross-origin request denied`：在配置里加 `Webd.Host 你的域名`（可多条，或写 `Webd.Host a.com,b.com`），或用 `-host` 参数；反向代理请同时保留原始 Host（如 nginx `proxy_set_header Host $http_host;`）。直接使用 `http://IP:端口` 访问无需配置
+- 外网通过域名（DDNS、反向代理等）访问时，浏览器写操作（上传、新建目录、重命名、删除、登录）会返回 `cross-origin request denied`：在配置里加 `Webd.Host 你的域名`（可多条，或写 `Webd.Host a.com,b.com`；也支持通配子域名 `Webd.Host *.example.com`，仅匹配子域名，不匹配 `example.com` 本身），或用 `-host` 参数；反向代理请同时保留原始 Host（如 nginx `proxy_set_header Host $http_host;`）。直接使用 `http://IP:端口` 访问无需配置。通配只建议用于自己可控的域名，不要写 `*.ddns.net` 这类公共后缀（任何人的子域名都会被视为可信）
 - 调试日志：`Webd.Debug` 开启后写 `webd.log`（与配置文件同目录），记录每个请求的状态码/字节数/耗时，以及登录、上传、建目录、重命名、删除、封禁等操作
 - 完全离线：服务端不发起任何外网连接；网页不使用 CDN/在线字体/外部图片；二维码在本地生成
 - 不支持视频预览/播放（已按要求移除），配置中的 `T` 权限保留但不生效
@@ -99,6 +99,7 @@ Webd.MaxConnSpeed 200K  # 单个连接/单个 wget 最大速度，每个请求�
 
 # 外网通过域名访问时额外信任的主机名（可多条；防止 DNS rebinding 的写操作校验用）
 # 直接用 IP/localhost 访问不需要；写了域名后浏览器上传/删除/登录才不会被拒
+# 支持通配子域名 *.example.com（只对自己可控的域名用，公共 ddns 域名不要通配）
 # Webd.Host nas.example.com
 
 # Webd.Hide           # 隐藏窗口和托盘（后台运行，仅 Windows 生效）
