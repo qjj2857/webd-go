@@ -1,0 +1,330 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+type Perm uint8
+
+const (
+	PermR Perm = 1 << iota
+	PermL
+	PermU
+	PermM
+	PermS
+	PermD
+)
+
+func (p Perm) Has(x Perm) bool { return p&x != 0 }
+
+func (p Perm) String() string {
+	var b strings.Builder
+	if p.Has(PermR) {
+		b.WriteByte('r')
+	}
+	if p.Has(PermL) {
+		b.WriteByte('l')
+	}
+	if p.Has(PermU) {
+		b.WriteByte('u')
+	}
+	if p.Has(PermM) {
+		b.WriteByte('m')
+	}
+	if p.Has(PermS) {
+		b.WriteByte('S')
+	}
+	if p.Has(PermD) {
+		b.WriteByte('D')
+	}
+	return b.String()
+}
+
+func parsePerm(s string) Perm {
+	var p Perm
+	for _, c := range s {
+		switch c {
+		case 'r':
+			p |= PermR
+		case 'l':
+			p |= PermL
+		case 'u':
+			p |= PermU
+		case 'm':
+			p |= PermM
+		case 'S':
+			p |= PermS
+		case 'D':
+			p |= PermD
+		case '0':
+			return 0
+		}
+	}
+	return p
+}
+
+type User struct {
+	Name  string
+	Pass  string
+	Perms Perm
+}
+
+type Config struct {
+	Root         string
+	Path         string
+	Listen       []string
+	Users        []User
+	Guest        Perm
+	Hide         bool
+	Debug        bool
+	Browser      string
+	MaxSpeed     int64
+	MaxConnSpeed int64
+	Bans         map[string]int64
+}
+
+func parseSize(s string) int64 {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	if s == "" || s == "0" {
+		return 0
+	}
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "K"):
+		mult, s = 1<<10, strings.TrimSuffix(s, "K")
+	case strings.HasSuffix(s, "M"):
+		mult, s = 1<<20, strings.TrimSuffix(s, "M")
+	case strings.HasSuffix(s, "G"):
+		mult, s = 1<<30, strings.TrimSuffix(s, "G")
+	case strings.HasSuffix(s, "B"):
+		s = strings.TrimSuffix(s, "B")
+	}
+	s = strings.TrimSuffix(s, "B")
+	if n, err := strconv.ParseFloat(s, 64); err == nil && n > 0 {
+		return int64(n * float64(mult))
+	}
+	return 0
+}
+
+// splitLine splits a config line into fields, honoring double quotes.
+func splitLine(line string) []string {
+	var out []string
+	var cur strings.Builder
+	quoted, has := false, false
+	for _, c := range line {
+		switch {
+		case c == '"':
+			quoted = !quoted
+			has = true
+		case (c == ' ' || c == '\t' || c == '\r') && !quoted:
+			if has || cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+				has = false
+			}
+		case c == '#' && !quoted && cur.Len() == 0 && !has:
+			return out
+		default:
+			cur.WriteRune(c)
+		}
+	}
+	if has || cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func loadConfigFile(cfg *Config, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		toks := splitLine(line)
+		if len(toks) == 0 {
+			continue
+		}
+		key := strings.ToLower(toks[0])
+		switch key {
+		case "webd.root":
+			if len(toks) > 1 {
+				cfg.Root = toks[1]
+			}
+		case "webd.listen":
+			if len(toks) > 1 {
+				cfg.Listen = append(cfg.Listen, toks[1])
+			}
+		case "webd.user":
+			if len(toks) >= 4 {
+				cfg.Users = append(cfg.Users, User{Name: toks[2], Pass: toks[3], Perms: parsePerm(toks[1])})
+			}
+		case "webd.guest":
+			if len(toks) > 1 {
+				cfg.Guest = parsePerm(toks[1])
+			}
+		case "webd.hide":
+			cfg.Hide = true
+		case "webd.debug":
+			cfg.Debug = len(toks) == 1 || parseBool(toks[1])
+		case "webd.browser":
+			if len(toks) > 1 {
+				cfg.Browser = toks[1]
+			}
+		case "webd.maxspeed":
+			if len(toks) > 1 {
+				cfg.MaxSpeed = parseSize(toks[1])
+			}
+		case "webd.maxconnspeed":
+			if len(toks) > 1 {
+				cfg.MaxConnSpeed = parseSize(toks[1])
+			}
+		case "webd.ban":
+			if len(toks) > 2 {
+				if ts, err := strconv.ParseInt(toks[2], 10, 64); err == nil {
+					cfg.Bans[toks[1]] = ts
+				}
+			}
+		}
+	}
+	return sc.Err()
+}
+
+func parseBool(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func loadConfig() (*Config, error) {
+	cfg := &Config{
+		Guest: PermR | PermL,
+		Bans:  map[string]int64{},
+	}
+	fs := flag.NewFlagSet("webd-go", flag.ContinueOnError)
+	var confPath, root, guest, browser string
+	var hide, debug bool
+	var listens, users multiFlag
+	fs.StringVar(&confPath, "c", "", "config file path")
+	fs.StringVar(&root, "w", "", "web root directory")
+	fs.StringVar(&guest, "g", "", "guest permissions, 0 to disable")
+	fs.StringVar(&browser, "B", "", "browser path")
+	fs.BoolVar(&hide, "h", false, "hide window and tray icon")
+	fs.BoolVar(&debug, "debug", false, "enable debug logging")
+	fs.Var(&listens, "l", "listen address, repeatable")
+	fs.Var(&users, "u", "perms:user:pass, repeatable")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		return nil, err
+	}
+
+	// Configuration file: explicit -c, otherwise ./webd.conf or /etc/webd.conf.
+	if confPath != "" {
+		cfg.Path = confPath
+		if err := loadConfigFile(cfg, confPath); err != nil {
+			return nil, fmt.Errorf("load config: %w", err)
+		}
+	} else {
+		if _, err := os.Stat("webd.conf"); err == nil {
+			cfg.Path = "webd.conf"
+			if err := loadConfigFile(cfg, "webd.conf"); err != nil {
+				return nil, err
+			}
+		} else if runtime.GOOS != "windows" {
+			if _, err := os.Stat("/etc/webd.conf"); err == nil {
+				cfg.Path = "/etc/webd.conf"
+				_ = loadConfigFile(cfg, "/etc/webd.conf")
+			}
+		}
+	}
+	if len(cfg.Listen) == 0 {
+		cfg.Listen = []string{"9212"}
+	}
+	if len(listens) > 0 {
+		cfg.Listen = listens
+	}
+	if cfg.Root == "" {
+		// Default share root is the "web" subdirectory next to the working directory.
+		cfg.Root = "web"
+		if err := os.MkdirAll(cfg.Root, 0755); err != nil {
+			return nil, fmt.Errorf("create default root: %w", err)
+		}
+	}
+	if root != "" {
+		cfg.Root = root
+	}
+	if guest != "" {
+		cfg.Guest = parsePerm(guest)
+	}
+	if hide {
+		cfg.Hide = true
+	}
+	if debug {
+		cfg.Debug = true
+	}
+	if browser != "" {
+		cfg.Browser = browser
+	}
+	for _, u := range users {
+		parts := strings.SplitN(u, ":", 3)
+		if len(parts) == 3 {
+			cfg.Users = append(cfg.Users, User{Name: parts[1], Pass: parts[2], Perms: parsePerm(parts[0])})
+		}
+	}
+	if cfg.Path == "" {
+		cfg.Path = "webd.conf"
+	}
+
+	abs, err := filepath.Abs(cfg.Root)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Root = abs
+	if st, err := os.Stat(cfg.Root); err != nil || !st.IsDir() {
+		return nil, errors.New("root directory does not exist: " + cfg.Root)
+	}
+	return cfg, nil
+}
+
+// normalizeListen turns "9212" into ":9212" and strips the ",Dual" suffix.
+func normalizeListen(spec string) string {
+	spec = strings.TrimSpace(spec)
+	if i := strings.IndexByte(spec, ','); i >= 0 {
+		spec = spec[:i]
+	}
+	if _, err := strconv.Atoi(spec); err == nil {
+		return ":" + spec
+	}
+	return spec
+}
+
+// listenPort returns the port from the first listen spec, for display/QR use.
+func (c *Config) listenPort() string {
+	if len(c.Listen) == 0 {
+		return "9212"
+	}
+	s := normalizeListen(c.Listen[0])
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		return s[i+1:]
+	}
+	return s
+}

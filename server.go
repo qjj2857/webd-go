@@ -1,0 +1,1013 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
+)
+
+//go:embed web/index.html
+var indexHTML []byte
+
+const maxEditSize = 1 << 20 // 1MB
+
+var textExts = map[string]bool{
+	"txt": true, "md": true, "markdown": true, "json": true, "log": true,
+	"ini": true, "conf": true, "cfg": true, "yaml": true, "yml": true,
+	"xml": true, "csv": true, "tsv": true, "properties": true, "toml": true,
+	"go": true, "py": true, "js": true, "mjs": true, "ts": true, "tsx": true,
+	"jsx": true, "css": true, "html": true, "htm": true, "sh": true, "bat": true,
+	"cmd": true, "c": true, "h": true, "cpp": true, "hpp": true, "cc": true,
+	"java": true, "php": true, "rs": true, "sql": true, "lua": true, "pl": true,
+	"rb": true, "vue": true, "nfo": true, "srt": true, "ass": true, "iss": true,
+}
+
+func extOf(name string) string {
+	i := strings.LastIndexByte(name, '.')
+	if i < 0 || i == len(name)-1 {
+		return ""
+	}
+	return strings.ToLower(name[i+1:])
+}
+
+func isTextExt(name string) bool { return textExts[extOf(name)] }
+
+func contentTypeOf(name string) string {
+	switch extOf(name) {
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "avif":
+		return "image/avif"
+	case "bmp":
+		return "image/bmp"
+	case "ico":
+		return "image/x-icon"
+	case "pdf":
+		return "application/pdf"
+	}
+	if isTextExt(name) {
+		return "text/plain; charset=utf-8"
+	}
+	return "application/octet-stream"
+}
+
+func hiddenPath(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if strings.HasPrefix(seg, ".") && seg != "." && seg != ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// isTrash reports whether rel points at the recycle bin (case-insensitive for Windows).
+func isTrash(rel string) bool {
+	first := rel
+	if i := strings.IndexByte(rel, '/'); i >= 0 {
+		first = rel[:i]
+	}
+	return strings.EqualFold(first, ".Trash")
+}
+
+type session struct {
+	user  string
+	perms Perm
+	exp   time.Time
+}
+
+type Server struct {
+	cfg      *Config
+	root     string
+	rootReal string
+	global   *pace
+	stats    *tracker
+	mu       sync.Mutex
+	sessions map[string]session
+	bans     map[string]time.Time
+	fails    map[string]int
+}
+
+func newServer(cfg *Config) *Server {
+	s := &Server{
+		cfg:      cfg,
+		root:     cfg.Root,
+		global:   newPace(cfg.MaxSpeed),
+		stats:    newTracker(),
+		sessions: map[string]session{},
+		bans:     map[string]time.Time{},
+		fails:    map[string]int{},
+	}
+	s.rootReal = cfg.Root
+	if rp, err := filepath.EvalSymlinks(cfg.Root); err == nil {
+		s.rootReal = rp
+	}
+	for ip, until := range cfg.Bans {
+		if time.Now().Unix() < until {
+			s.bans[ip] = time.Unix(until, 0)
+		}
+	}
+	return s
+}
+
+func clientIP(r *http.Request) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+func (s *Server) isBanned(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.bans[ip]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(until) {
+		return true
+	}
+	// Ban expired: remove it from memory and from the config file.
+	delete(s.bans, ip)
+	delete(s.fails, ip)
+	s.saveBansLocked()
+	return false
+}
+
+func (s *Server) recordFail(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if until, ok := s.bans[ip]; ok && time.Now().Before(until) {
+		return true
+	}
+	s.fails[ip]++
+	if s.fails[ip] >= 3 {
+		s.bans[ip] = time.Now().Add(time.Hour)
+		delete(s.fails, ip)
+		s.saveBansLocked()
+		dlog("ban ip %s for 1 hour (3 failed attempts)", ip)
+		return true
+	}
+	return false
+}
+
+func (s *Server) clearFail(ip string) {
+	s.mu.Lock()
+	delete(s.fails, ip)
+	s.mu.Unlock()
+}
+
+// saveBansLocked rewrites the config file, replacing all Webd.Ban lines with the active bans.
+func (s *Server) saveBansLocked() {
+	if s.cfg.Path == "" {
+		return
+	}
+	data, _ := os.ReadFile(s.cfg.Path)
+	var out []string
+	for _, ln := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ln)), "webd.ban") {
+			continue
+		}
+		out = append(out, ln)
+	}
+	ips := make([]string, 0, len(s.bans))
+	for ip := range s.bans {
+		ips = append(ips, ip)
+	}
+	sort.Strings(ips)
+	for _, ip := range ips {
+		out = append(out, fmt.Sprintf("Webd.Ban %s %d", ip, s.bans[ip].Unix()))
+	}
+	_ = os.WriteFile(s.cfg.Path, []byte(strings.Join(out, "\n")+"\n"), 0644)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if debugLog != nil {
+		lw := &logWriter{ResponseWriter: w}
+		w = lw
+		start := time.Now()
+		defer func() {
+			st := lw.status
+			if st == 0 {
+				st = 200
+			}
+			dlog("%s %s %s -> %d %dB %s", clientIP(r), r.Method, r.URL.RequestURI(), st, lw.bytes, time.Since(start).Round(time.Millisecond))
+		}()
+	}
+	if s.isBanned(clientIP(r)) {
+		dlog("reject banned ip %s", clientIP(r))
+		httpErr(w, 403, "too many failed login attempts, IP banned for 1 hour")
+		return
+	}
+	p := r.URL.Path
+	switch p {
+	case "/", "/index.html":
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Write(indexHTML)
+			return
+		}
+	case "/api/list":
+		s.handleList(w, r)
+		return
+	case "/api/me":
+		perm, user, logged, _ := s.auth(r)
+		writeJSON(w, 200, map[string]any{"perms": perm.String(), "user": user, "logged": logged})
+		return
+	case "/api/login":
+		s.handleLogin(w, r)
+		return
+	case "/api/logout":
+		s.handleLogout(w, r)
+		return
+	case "/api/qr.png":
+		s.handleQR(w, r)
+		return
+	case "/api/zip":
+		s.handleZip(w, r)
+		return
+	case "/favicon.ico":
+		w.Header().Set("Content-Type", "image/x-icon")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Write(appIcon)
+		return
+	case "/qrcode.js":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Write(qrJS)
+		return
+	case "/api/lanip":
+		writeJSON(w, 200, map[string]string{"ip": localIP()})
+		return
+	}
+
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		q := r.URL.Query()
+		if r.Method == http.MethodPost && (q.Has("mkdir") || q.Has("rename") || q.Has("delete")) {
+			s.handleOps(w, r)
+			return
+		}
+		s.handleUpload(w, r)
+		return
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		s.handleDownload(w, r)
+		return
+	}
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
+	if name, pass, ok := r.BasicAuth(); ok {
+		for _, u := range s.cfg.Users {
+			if u.Name == name && u.Pass == pass {
+				s.clearFail(clientIP(r))
+				return u.Perms, name, true, false
+			}
+		}
+		s.recordFail(clientIP(r))
+		dlog("basic auth failed: user=%q ip=%s", name, clientIP(r))
+		return 0, "", false, true
+	}
+	if c, err := r.Cookie("u"); err == nil && c.Value != "" {
+		s.mu.Lock()
+		sess, ok := s.sessions[c.Value]
+		s.mu.Unlock()
+		if ok && time.Now().Before(sess.exp) {
+			return sess.perms, sess.user, true, false
+		}
+	}
+	guest := s.cfg.Guest
+	if len(s.cfg.Users) > 0 {
+		// Unauthenticated visitors may still download files with wget/curl if guest has r,
+		// but they cannot enter the web UI or list directories.
+		guest &= PermR
+	}
+	return guest, "", false, false
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func httpErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// cleanTempUploads removes leftover ".webd-upload-*" files from uploads interrupted by a crash.
+func cleanTempUploads(root string) int {
+	n := 0
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && strings.EqualFold(d.Name(), ".Trash") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type().IsRegular() && strings.HasPrefix(d.Name(), ".webd-upload-") {
+			if os.Remove(p) == nil {
+				n++
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+// resolve maps a URL path to a clean relative path and an absolute local path,
+// rejecting traversal (".."), absolute/Windows drive paths and symlink escapes.
+func (s *Server) resolve(p string) (rel, full string, ok bool) {
+	if runtime.GOOS == "windows" {
+		p = strings.ReplaceAll(p, "\\", "/")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			dlog("reject path %q: contains '..'", p)
+			return "", "", false
+		}
+		if runtime.GOOS == "windows" && strings.Contains(seg, ":") {
+			dlog("reject path %q: drive/colon segment", p)
+			return "", "", false
+		}
+	}
+	clean := path.Clean("/" + strings.TrimPrefix(p, "/"))
+	rel = strings.TrimPrefix(clean, "/")
+	if isTrash(rel) {
+		dlog("reject path %q: trash is private", p)
+		return "", "", false
+	}
+	full = filepath.Join(s.root, filepath.FromSlash(rel))
+	r, err := filepath.Rel(s.root, full)
+	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(os.PathSeparator)) || filepath.IsAbs(r) {
+		dlog("reject path %q: escapes root", p)
+		return "", "", false
+	}
+	if !withinReal(s.rootReal, full) {
+		dlog("reject path %q: symlink escapes root", p)
+		return "", "", false
+	}
+	return rel, full, true
+}
+
+// withinReal checks that full stays inside rootReal even through existing symlinks.
+func withinReal(rootReal, full string) bool {
+	p := full
+	var rest []string
+	for {
+		if _, err := os.Lstat(p); err == nil {
+			rp, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				return false
+			}
+			p = rp
+			break
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return false
+		}
+		rest = append([]string{filepath.Base(p)}, rest...)
+		p = parent
+	}
+	real := filepath.Join(append([]string{p}, rest...)...)
+	r, err := filepath.Rel(rootReal, real)
+	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(os.PathSeparator)) || filepath.IsAbs(r) {
+		return false
+	}
+	return true
+}
+
+type listEntry struct {
+	Name     string `json:"name"`
+	Dir      bool   `json:"dir"`
+	Size     int64  `json:"size"`
+	MTime    int64  `json:"mtime"`
+	Editable bool   `json:"editable"`
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	perm, user, logged, _ := s.auth(r)
+	qp := r.URL.Query().Get("path")
+	if qp == "" {
+		qp = "/"
+	}
+	rel, full, ok := s.resolve(qp)
+	if !ok {
+		httpErr(w, 400, "bad path")
+		return
+	}
+	if !perm.Has(PermL) {
+		writeJSON(w, 403, map[string]any{"error": "no list permission", "perms": perm.String(), "user": user, "logged": logged})
+		return
+	}
+	if hiddenPath(rel) && !perm.Has(PermS) {
+		httpErr(w, 404, "not found")
+		return
+	}
+	st, err := os.Stat(full)
+	if err != nil || !st.IsDir() {
+		httpErr(w, 404, "directory not found")
+		return
+	}
+	des, err := os.ReadDir(full)
+	if err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
+	entries := make([]listEntry, 0, len(des))
+	for _, de := range des {
+		name := de.Name()
+		if strings.EqualFold(name, ".Trash") {
+			continue
+		}
+		if strings.HasPrefix(name, ".") && !perm.Has(PermS) {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(full, name))
+		if err != nil {
+			continue
+		}
+		isDir := info.IsDir()
+		entries = append(entries, listEntry{
+			Name:     name,
+			Dir:      isDir,
+			Size:     info.Size(),
+			MTime:    info.ModTime().Unix(),
+			Editable: !isDir && isTextExt(name) && info.Size() <= maxEditSize,
+		})
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].Dir != entries[j].Dir {
+			return entries[i].Dir
+		}
+		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+	})
+	outPath := "/" + rel
+	if rel == "" {
+		outPath = "/"
+	} else {
+		outPath += "/"
+	}
+	dlog("list %s: %d entries", outPath, len(entries))
+	writeJSON(w, 200, map[string]any{
+		"path": outPath, "perms": perm.String(), "user": user, "logged": logged, "entries": entries,
+	})
+}
+
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
+	perm, user, _, _ := s.auth(r)
+	rel, full, ok := s.resolve(r.URL.Path)
+	if !ok || rel == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if hiddenPath(rel) && !perm.Has(PermS) {
+		http.NotFound(w, r)
+		return
+	}
+	if !perm.Has(PermR) {
+		httpErr(w, 403, "no read permission")
+		return
+	}
+	if r.URL.Query().Has("text") {
+		s.handleText(w, r, rel, full)
+		return
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", contentTypeOf(rel))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("ETag", fmt.Sprintf("\"%x-%x\"", st.ModTime().UnixNano(), st.Size()))
+	var rw http.ResponseWriter = w
+	if r.Method != http.MethodHead && (s.cfg.MaxSpeed > 0 || s.cfg.MaxConnSpeed > 0) {
+		lw := newLimitWriter(w, newPace(s.cfg.MaxConnSpeed), s.global)
+		rw = &limitResponseWriter{ResponseWriter: w, w: lw}
+	}
+	if r.Method != http.MethodHead {
+		id := s.stats.begin(clientIP(r), user, rel, st.Size())
+		defer s.stats.end(id)
+		rw = &dlWriter{ResponseWriter: rw, t: s.stats, id: id}
+	}
+	http.ServeContent(rw, r, path.Base(rel), st.ModTime(), f)
+}
+
+func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full string) {
+	if !isTextExt(rel) {
+		httpErr(w, 415, "not a text file")
+		return
+	}
+	st, err := os.Stat(full)
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	if st.Size() > maxEditSize {
+		httpErr(w, 413, "file too large to edit")
+		return
+	}
+	data, err := os.ReadFile(full)
+	if err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
+	text, enc, ok := decodeText(data, r.URL.Query().Get("enc"))
+	if !ok {
+		httpErr(w, 400, "decode failed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Encoding", enc)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write([]byte(text))
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	perm, _, _, _ := s.auth(r)
+	if !perm.Has(PermU) {
+		httpErr(w, 403, "no upload permission")
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/") {
+		httpErr(w, 400, "upload path must include a file name")
+		return
+	}
+	rel, full, ok := s.resolve(r.URL.Path)
+	if !ok || rel == "" {
+		httpErr(w, 400, "bad path")
+		return
+	}
+	if hiddenPath(rel) && !perm.Has(PermS) {
+		httpErr(w, 403, "hidden path")
+		return
+	}
+	dir := filepath.Dir(full)
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		httpErr(w, 404, "directory not found")
+		return
+	}
+	if st, err := os.Stat(full); err == nil && st.IsDir() {
+		httpErr(w, 409, "target is a directory")
+		return
+	}
+
+	// Editor save with a chosen encoding: body is UTF-8 text, convert before writing.
+	var body io.Reader = r.Body
+	if encName := r.URL.Query().Get("enc"); encName != "" && r.Method == http.MethodPut {
+		data, err := io.ReadAll(io.LimitReader(r.Body, maxEditSize+1))
+		if err != nil || len(data) > maxEditSize {
+			httpErr(w, 413, "file too large")
+			return
+		}
+		out, _, ok := encodeText(string(data), encName)
+		if !ok {
+			httpErr(w, 400, "unsupported encoding")
+			return
+		}
+		body = bytes.NewReader(out)
+	}
+
+	// Old webd upload protocol resumes at RaOff: bytes=<start base36>/<total base36>.
+	offset := int64(0)
+	if h := r.Header.Get("RaOff"); h != "" {
+		h = strings.TrimSpace(h)
+		if i := strings.IndexByte(h, '='); i >= 0 {
+			if parts := strings.SplitN(h[i+1:], "/", 2); len(parts) == 2 {
+				if n, err := strconv.ParseInt(parts[0], 36, 64); err == nil && n > 0 {
+					offset = n
+				}
+			}
+		}
+	}
+
+	if offset > 0 {
+		f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE, 0644)
+		if err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		if _, err = f.Seek(offset, io.SeekStart); err == nil {
+			var n int64
+			n, err = io.Copy(f, body)
+			if err == nil {
+				err = f.Truncate(offset + n)
+			}
+		}
+		cerr := f.Close()
+		if err == nil {
+			err = cerr
+		}
+		if err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+	} else {
+		tmp, err := os.CreateTemp(dir, ".webd-upload-*")
+		if err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		_, err = io.Copy(tmp, body)
+		cerr := tmp.Close()
+		if err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = os.Chmod(tmp.Name(), 0644)
+		}
+		if err == nil {
+			err = os.Rename(tmp.Name(), full)
+		}
+		if err != nil {
+			os.Remove(tmp.Name())
+			httpErr(w, 500, err.Error())
+			return
+		}
+	}
+
+	// Old upload URL: /path/file?N<base36 mtime>
+	if rawq := r.URL.RawQuery; strings.HasPrefix(rawq, "N") {
+		if ts, err := strconv.ParseInt(rawq[1:], 36, 64); err == nil && ts > 0 {
+			t := time.Unix(ts, 0)
+			_ = os.Chtimes(full, t, t)
+		}
+	}
+	if st, err := os.Stat(full); err == nil {
+		dlog("upload %s size=%d offset=%d enc=%q ip=%s", rel, st.Size(), offset, r.URL.Query().Get("enc"), clientIP(r))
+	}
+	w.WriteHeader(200)
+}
+
+// handleZip streams selected files/folders as a zip archive (folders recursively).
+func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
+	perm, user, _, _ := s.auth(r)
+	if !perm.Has(PermR) {
+		httpErr(w, 403, "no read permission")
+		return
+	}
+	var req struct {
+		Paths []string `json:"paths"`
+		Dir   string   `json:"dir"`
+	}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := r.ParseForm(); err == nil {
+			req.Paths = r.Form["paths"]
+			req.Dir = r.FormValue("dir")
+		}
+	} else if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		req.Paths = nil
+	}
+	if len(req.Paths) == 0 {
+		httpErr(w, 400, "bad request")
+		return
+	}
+	type item struct{ rel, full string }
+	var items []item
+	seen := map[string]bool{}
+	for _, p := range req.Paths {
+		rel, full, ok := s.resolve(p)
+		if !ok || rel == "" {
+			httpErr(w, 400, "bad path")
+			return
+		}
+		if hiddenPath(rel) && !perm.Has(PermS) {
+			httpErr(w, 404, "not found")
+			return
+		}
+		if _, err := os.Stat(full); err != nil {
+			httpErr(w, 404, "not found")
+			return
+		}
+		if !seen[rel] {
+			seen[rel] = true
+			items = append(items, item{rel, full})
+		}
+	}
+	name := "webd.zip"
+	if len(items) == 1 {
+		name = path.Base(items[0].rel) + ".zip"
+	} else if d := strings.Trim(req.Dir, "/"); d != "" {
+		name = path.Base(d) + ".zip"
+	} else if rb := filepath.Base(strings.TrimRight(s.root, `/\`)); rb != "" && rb != "." && rb != string(filepath.Separator) {
+		name = rb + ".zip"
+	}
+	dlog("zip %s (%d items) ip=%s", name, len(items), clientIP(r))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
+	w.Header().Set("Cache-Control", "no-store")
+	id := s.stats.begin(clientIP(r), user, name, 0)
+	defer s.stats.end(id)
+	w = &dlWriter{ResponseWriter: w, t: s.stats, id: id}
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+
+	for _, it := range items {
+		base := path.Base(it.rel)
+		_ = filepath.WalkDir(it.full, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			rp, err := filepath.Rel(it.full, p)
+			if err != nil {
+				return nil
+			}
+			rp = filepath.ToSlash(rp)
+			if rp == "." {
+				rp = ""
+			}
+			rel := it.rel
+			if rp != "" {
+				rel = path.Join(it.rel, rp)
+			}
+			if isTrash(rel) || (hiddenPath(rel) && !perm.Has(PermS)) || !withinReal(s.rootReal, p) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			entry := base
+			if rp != "" {
+				entry = base + "/" + rp
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				h := &zip.FileHeader{Name: entry + "/", Method: zip.Store}
+				h.Modified = info.ModTime()
+				_, err = zw.CreateHeader(h)
+				return err
+			}
+			h, err := zip.FileInfoHeader(info)
+			if err != nil {
+				return nil
+			}
+			h.Name = entry
+			h.Method = zip.Store
+			fw, err := zw.CreateHeader(h)
+			if err != nil {
+				return err
+			}
+			f, err := os.Open(p)
+			if err != nil {
+				return nil
+			}
+			_, err = io.Copy(fw, f)
+			f.Close()
+			return err
+		})
+	}
+}
+
+func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
+	perm, _, _, _ := s.auth(r)
+	if !perm.Has(PermM) {
+		httpErr(w, 403, "no modify permission")
+		return
+	}
+	q := r.URL.Query()
+	rel, full, ok := s.resolve(r.URL.Path)
+	if !ok || rel == "" {
+		httpErr(w, 400, "bad path")
+		return
+	}
+	switch {
+	case q.Has("mkdir"):
+		if hiddenPath(rel) && !perm.Has(PermS) {
+			httpErr(w, 403, "hidden path")
+			return
+		}
+		if _, err := os.Stat(full); err == nil {
+			httpErr(w, 409, "already exists")
+			return
+		}
+		if err := os.Mkdir(full, 0755); err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		dlog("mkdir %s ip=%s", rel, clientIP(r))
+		w.WriteHeader(200)
+
+	case q.Has("rename"):
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		dst := strings.TrimSpace(string(body))
+		if dst == "" {
+			httpErr(w, 400, "empty destination")
+			return
+		}
+		if _, err := os.Stat(full); err != nil {
+			httpErr(w, 404, "source not found")
+			return
+		}
+		if !strings.HasPrefix(dst, "/") {
+			parent := path.Dir("/" + rel)
+			dst = strings.TrimSuffix(parent, "/") + "/" + dst
+		}
+		drel, dfull, ok := s.resolve(dst)
+		if !ok || drel == "" {
+			httpErr(w, 400, "bad destination")
+			return
+		}
+		if drel == rel {
+			w.WriteHeader(200)
+			return
+		}
+		if hiddenPath(drel) && !perm.Has(PermS) {
+			httpErr(w, 403, "hidden destination")
+			return
+		}
+		if _, err := os.Stat(dfull); err == nil {
+			httpErr(w, 409, "destination exists")
+			return
+		}
+		if st, err := os.Stat(filepath.Dir(dfull)); err != nil || !st.IsDir() {
+			httpErr(w, 404, "destination directory not found")
+			return
+		}
+		if err := os.Rename(full, dfull); err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		dlog("rename %s -> %s ip=%s", rel, drel, clientIP(r))
+		w.WriteHeader(200)
+
+	case q.Has("delete"):
+		if _, err := os.Stat(full); err != nil {
+			httpErr(w, 404, "not found")
+			return
+		}
+		// Move to .Trash/<original directory>/.<timestamp>.<name>, keeping hierarchy.
+		parentRel := path.Dir(rel)
+		if parentRel == "." {
+			parentRel = ""
+		}
+		trashDir := filepath.Join(s.root, ".Trash", filepath.FromSlash(parentRel))
+		if err := os.MkdirAll(trashDir, 0755); err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		base := path.Base(rel)
+		ts := time.Now().Unix()
+		var dest, destBase string
+		for {
+			destBase = fmt.Sprintf(".%d.%s", ts, base)
+			dest = filepath.Join(trashDir, destBase)
+			if _, err := os.Stat(dest); os.IsNotExist(err) {
+				break
+			}
+			ts++
+		}
+		if err := os.Rename(full, dest); err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		trashRel := path.Join("/.Trash", parentRel, destBase)
+		dlog("delete %s -> %s ip=%s", rel, trashRel, clientIP(r))
+		writeJSON(w, 200, map[string]string{"trashed": trashRel})
+	}
+}
+
+func randomToken() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ip := clientIP(r)
+	user, pass := r.PostFormValue("user"), r.PostFormValue("pass")
+	for _, u := range s.cfg.Users {
+		if u.Name == user && u.Pass == pass {
+			s.clearFail(ip)
+			tok := randomToken()
+			now := time.Now()
+			s.mu.Lock()
+			for k, v := range s.sessions {
+				if now.After(v.exp) {
+					delete(s.sessions, k)
+				}
+			}
+			s.sessions[tok] = session{user: u.Name, perms: u.Perms, exp: now.Add(7 * 24 * time.Hour)}
+			s.mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "u", Value: tok, Path: "/", MaxAge: 7 * 24 * 3600, SameSite: http.SameSiteLaxMode})
+			dlog("login ok user=%s perms=%s ip=%s", u.Name, u.Perms, ip)
+			writeJSON(w, 200, map[string]any{"user": u.Name, "perms": u.Perms.String()})
+			return
+		}
+	}
+	if s.recordFail(ip) {
+		httpErr(w, 403, "too many failed login attempts, IP banned for 1 hour")
+		return
+	}
+	dlog("login failed user=%q ip=%s", user, ip)
+	httpErr(w, 401, "wrong username or password")
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie("u"); err == nil {
+		s.mu.Lock()
+		delete(s.sessions, c.Value)
+		s.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{Name: "u", Value: "", Path: "/", MaxAge: -1})
+	writeJSON(w, 200, map[string]string{"ok": "1"})
+}
+
+func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
+	u := r.URL.Query().Get("url")
+	if u == "" || len(u) > 1024 {
+		httpErr(w, 400, "bad url")
+		return
+	}
+	png, err := qrcode.Encode(u, qrcode.Medium, 512)
+	if err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(png)
+}
+
+func localIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	fallback := ""
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		v4 := ipn.IP.To4()
+		if v4 == nil {
+			continue
+		}
+		if v4[0] == 10 || (v4[0] == 192 && v4[1] == 168) || (v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31) {
+			return v4.String()
+		}
+		if fallback == "" {
+			fallback = v4.String()
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "127.0.0.1"
+}
+
+func accessURLs(cfg *Config) []string {
+	port := cfg.listenPort()
+	ip := localIP()
+	lan := "http://" + net.JoinHostPort(ip, port) + "/"
+	local := "http://127.0.0.1:" + port + "/"
+	if lan == local {
+		return []string{local}
+	}
+	return []string{lan, local}
+}

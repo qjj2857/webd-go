@@ -1,0 +1,482 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParsers(t *testing.T) {
+	if parseSize("200K") != 200*1024 || parseSize("2M") != 2*1024*1024 || parseSize("0") != 0 {
+		t.Fatal("parseSize")
+	}
+	if parsePerm("rlumSD").String() != "rlumSD" || parsePerm("0") != 0 {
+		t.Fatal("parsePerm")
+	}
+	if got := splitLine(`Webd.Root "D:\my share" # comment`); len(got) != 2 || got[1] != `D:\my share` {
+		t.Fatalf("splitLine: %#v", got)
+	}
+	if normalizeListen("9212") != ":9212" || normalizeListen("[::]:9212,Dual") != "[::]:9212" {
+		t.Fatal("normalizeListen")
+	}
+}
+
+func TestHTTPFlow(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "NUC", "old"), 0755)
+	os.WriteFile(filepath.Join(root, "NUC", "old", "a.txt"), []byte("hello"), 0644)
+	os.WriteFile(filepath.Join(root, ".hidden"), []byte("x"), 0644)
+	cfg := &Config{Root: root, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM | PermS | PermD}}}
+	srv := newServer(cfg)
+
+	do := func(method, target, user, pass, body string, hdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	// guest cannot list/open web UI when users are configured, but can still download with wget/curl
+	w := do("GET", "/api/list?path=/NUC/old/", "", "", "", nil)
+	if w.Code != 403 || !strings.Contains(w.Body.String(), `"perms":"r"`) {
+		t.Fatalf("guest list should be 403 with read-only perms: %d %s", w.Code, w.Body)
+	}
+	w = do("GET", "/NUC/old/a.txt", "", "", "", nil)
+	if w.Code != 200 || w.Body.String() != "hello" {
+		t.Fatalf("guest download: %d %q", w.Code, w.Body)
+	}
+	// admin list: hidden files filtered, perms exposed
+	w = do("GET", "/api/list?path=/NUC/old/", "admin", "pass", "", nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"perms":"rlumSD"`) || !strings.Contains(w.Body.String(), "a.txt") {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	// fresh listing after external file creation (issue8)
+	os.WriteFile(filepath.Join(root, "NUC", "old", "new.txt"), []byte("n"), 0644)
+	w = do("GET", "/api/list?path=/NUC/old/", "admin", "pass", "", nil)
+	if !strings.Contains(w.Body.String(), "new.txt") {
+		t.Fatal("fresh list missing external file")
+	}
+	// download + range
+	w = do("GET", "/NUC/old/a.txt", "", "", "", nil)
+	if w.Code != 200 || w.Body.String() != "hello" {
+		t.Fatalf("download: %d %q", w.Code, w.Body)
+	}
+	w = do("GET", "/NUC/old/a.txt", "", "", "", map[string]string{"Range": "bytes=1-3"})
+	if w.Code != 206 || w.Body.String() != "ell" {
+		t.Fatalf("range: %d %q", w.Code, w.Body)
+	}
+	if w = do("GET", "/.hidden", "", "", "", nil); w.Code != 404 {
+		t.Fatalf("hidden should be 404, got %d", w.Code)
+	}
+	// upload: guest denied, admin allowed
+	if w = do("PUT", "/NUC/old/up.txt", "", "", "v1", nil); w.Code != 403 {
+		t.Fatalf("guest upload: %d", w.Code)
+	}
+	if w = do("PUT", "/NUC/old/up.txt", "admin", "pass", "v1", nil); w.Code != 200 {
+		t.Fatalf("admin upload: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "NUC", "old", "up.txt")); string(b) != "v1" {
+		t.Fatalf("upload content: %q", b)
+	}
+	// old upload protocol (POST + RaOff + ?N)
+	if w = do("POST", "/NUC/old/legacy.txt?N123", "admin", "pass", "legacy", map[string]string{"RaOff": "bytes=0/6"}); w.Code != 200 {
+		t.Fatalf("legacy upload: %d", w.Code)
+	}
+	// mkdir, rename, delete keeps directory hierarchy in .Trash
+	if w = do("POST", "/NUC/old/sub?mkdir", "admin", "pass", "", nil); w.Code != 200 {
+		t.Fatalf("mkdir: %d", w.Code)
+	}
+	if w = do("POST", "/NUC/old/up.txt?rename", "admin", "pass", "/NUC/old/sub/moved.txt", nil); w.Code != 200 {
+		t.Fatalf("rename: %d %s", w.Code, w.Body)
+	}
+	w = do("POST", "/NUC/old/sub/moved.txt?delete", "admin", "pass", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	var delRes map[string]string
+	json.Unmarshal(w.Body.Bytes(), &delRes)
+	if !strings.HasPrefix(delRes["trashed"], "/.Trash/NUC/old/sub/.") || !strings.HasSuffix(delRes["trashed"], ".moved.txt") {
+		t.Fatalf("trash path: %q", delRes["trashed"])
+	}
+	trashFull := filepath.Join(root, filepath.FromSlash(delRes["trashed"]))
+	if b, _ := os.ReadFile(trashFull); string(b) != "v1" {
+		t.Fatalf("trash content: %q", b)
+	}
+	// text preview (GET ?text)
+	w = do("GET", "/NUC/old/a.txt?text", "", "", "", nil)
+	if w.Code != 200 || w.Body.String() != "hello" {
+		t.Fatalf("text: %d %q", w.Code, w.Body)
+	}
+	// login + cookie session
+	req := httptest.NewRequest("POST", "/api/login", strings.NewReader("user=admin&pass=pass"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	lw := httptest.NewRecorder()
+	srv.ServeHTTP(lw, req)
+	if lw.Code != 200 {
+		t.Fatalf("login: %d %s", lw.Code, lw.Body)
+	}
+	cookie := lw.Result().Cookies()[0]
+	req = httptest.NewRequest("GET", "/api/list?path=/", nil)
+	req.AddCookie(cookie)
+	lw = httptest.NewRecorder()
+	srv.ServeHTTP(lw, req)
+	if !strings.Contains(lw.Body.String(), `"logged":true`) || !strings.Contains(lw.Body.String(), ".hidden") {
+		t.Fatalf("cookie auth list: %s", lw.Body)
+	}
+	// .Trash is never exposed and cannot be touched even by admin with S permission
+	if w = do("GET", "/api/list?path=/", "admin", "pass", "", nil); w.Code != 200 || strings.Contains(w.Body.String(), ".Trash") {
+		t.Fatalf("root list must hide .Trash: %d %s", w.Code, w.Body)
+	}
+	if w = do("GET", "/api/list?path=/.Trash", "admin", "pass", "", nil); w.Code == 200 {
+		t.Fatalf("listing .Trash should fail: %d", w.Code)
+	}
+	if w = do("POST", "/.Trash?delete", "admin", "pass", "", nil); w.Code == 200 {
+		t.Fatalf("deleting .Trash should fail: %d", w.Code)
+	}
+	if w = do("POST", "/.trash?delete", "admin", "pass", "", nil); w.Code == 200 {
+		t.Fatalf("deleting .trash should fail: %d", w.Code)
+	}
+	if w = do("PUT", "/.Trash/x.txt", "admin", "pass", "x", nil); w.Code == 200 {
+		t.Fatalf("upload into .Trash should fail: %d", w.Code)
+	}
+	if w = do("POST", "/NUC/old?rename", "admin", "pass", "/.Trash/x", nil); w.Code == 200 {
+		t.Fatalf("rename into .Trash should fail: %d", w.Code)
+	}
+	if w = do("POST", "/.Trash/userdir?mkdir", "admin", "pass", "", nil); w.Code == 200 {
+		t.Fatalf("mkdir in .Trash should fail: %d", w.Code)
+	}
+	// QR png
+	w = do("GET", "/api/qr.png?url=http%3A%2F%2Fexample.com", "", "", "", nil)
+	if w.Code != 200 || !bytes.HasPrefix(w.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("qr: %d", w.Code)
+	}
+	// client-side QR library
+	w = do("GET", "/qrcode.js", "", "", "", nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "qrcode") {
+		t.Fatalf("qrcode.js: %d", w.Code)
+	}
+	// SPA page
+	w = do("GET", "/", "", "", "", nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "webd") {
+		t.Fatalf("index: %d", w.Code)
+	}
+	// bad range / nonexistent
+	if w = do("GET", "/nope", "", "", "", nil); w.Code != 404 {
+		t.Fatalf("missing: %d", w.Code)
+	}
+	io.Copy(io.Discard, w.Body)
+}
+
+func TestPathSafety(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(root, "ok.txt"), []byte("ok"), 0644)
+	os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0644)
+	cfg := &Config{Root: root, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM | PermS}}}
+	srv := newServer(cfg)
+
+	for _, p := range []string{"/../secret.txt", "/NUC/../../secret.txt", `\..\secret.txt`, ".."} {
+		if _, _, ok := srv.resolve(p); ok {
+			t.Fatalf("resolve(%q) should be rejected", p)
+		}
+	}
+	// rename destination escaping the root must be rejected
+	req := httptest.NewRequest("POST", "/ok.txt?rename", strings.NewReader("/../evil.txt"))
+	req.SetBasicAuth("admin", "pass")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("rename escape: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "evil.txt")); err == nil {
+		t.Fatal("escape file created")
+	}
+	// upload with traversal is rejected
+	req = httptest.NewRequest("PUT", "/ok.txt", strings.NewReader("x"))
+	req.URL.Path = "/../evil.txt"
+	req.SetBasicAuth("admin", "pass")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("upload escape: %d %s", w.Code, w.Body)
+	}
+	// symlink inside root pointing outside must not be readable
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err == nil {
+		req = httptest.NewRequest("GET", "/link/secret.txt", nil)
+		w = httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code == 200 {
+			t.Fatalf("symlink escape allowed: %s", w.Body)
+		}
+	}
+}
+
+func TestEncoding(t *testing.T) {
+	root := t.TempDir()
+	// GBK bytes for "你好\n"
+	gbkHello := []byte{0xC4, 0xE3, 0xBA, 0xC3, 0x0A}
+	os.WriteFile(filepath.Join(root, "g.txt"), gbkHello, 0644)
+	cfg := &Config{Root: root, Guest: PermR, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermU}}}
+	srv := newServer(cfg)
+	do := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if method == "PUT" {
+			req.SetBasicAuth("admin", "pass")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	// auto detect GBK
+	w := do("GET", "/g.txt?text", "")
+	if w.Code != 200 || w.Header().Get("X-Encoding") != "gbk" || w.Body.String() != "你好\n" {
+		t.Fatalf("gbk decode: %d enc=%q body=%q", w.Code, w.Header().Get("X-Encoding"), w.Body.String())
+	}
+	// explicit wrong encoding fails cleanly (UTF-8 bytes are not valid GBK? they are ASCII-compatible; test invalid UTF-8 as utf-8)
+	os.WriteFile(filepath.Join(root, "bad.txt"), []byte{0xC4, 0xE3}, 0644)
+	if w = do("GET", "/bad.txt?text&enc=utf-8", ""); w.Code != 400 {
+		t.Fatalf("invalid utf-8 should fail: %d", w.Code)
+	}
+	// save as GBK
+	w = do("PUT", "/g.txt?enc=gbk", "测试\n")
+	if w.Code != 200 {
+		t.Fatalf("save gbk: %d %s", w.Code, w.Body)
+	}
+	b, _ := os.ReadFile(filepath.Join(root, "g.txt"))
+	if !bytes.Equal(b, []byte{0xB2, 0xE2, 0xCA, 0xD4, 0x0A}) {
+		t.Fatalf("gbk bytes: % x", b)
+	}
+	// save as UTF-16 LE with BOM, auto-detected on read
+	w = do("PUT", "/u16.txt?enc=utf-16le", "hi")
+	if w.Code != 200 {
+		t.Fatalf("save utf16: %d %s", w.Code, w.Body)
+	}
+	b, _ = os.ReadFile(filepath.Join(root, "u16.txt"))
+	if !bytes.Equal(b, []byte{0xFF, 0xFE, 'h', 0, 'i', 0}) {
+		t.Fatalf("utf16 bytes: % x", b)
+	}
+	w = do("GET", "/u16.txt?text", "")
+	if w.Header().Get("X-Encoding") != "utf-16le" || w.Body.String() != "hi" {
+		t.Fatalf("utf16 read: enc=%q body=%q", w.Header().Get("X-Encoding"), w.Body.String())
+	}
+	// unsupported encoding
+	if w = do("PUT", "/g.txt?enc=nope", "x"); w.Code != 400 {
+		t.Fatalf("bad enc: %d", w.Code)
+	}
+}
+
+func TestZipDownload(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "dir", "sub"), 0755)
+	os.WriteFile(filepath.Join(root, "dir", "a.txt"), []byte("A"), 0644)
+	os.WriteFile(filepath.Join(root, "dir", "sub", "b.txt"), []byte("B"), 0644)
+	os.WriteFile(filepath.Join(root, "dir", ".hidden.txt"), []byte("H"), 0644)
+	os.WriteFile(filepath.Join(root, "top.txt"), []byte("T"), 0644)
+	os.WriteFile(filepath.Join(root, ".secret"), []byte("S"), 0644)
+	cfg := &Config{Root: root, Guest: PermR, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermS}}}
+	srv := newServer(cfg)
+	zipReq := func(body string, auth bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/zip", strings.NewReader(body))
+		if auth {
+			req.SetBasicAuth("admin", "pass")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	w := zipReq(`{"paths":["/dir","/top.txt"],"dir":"/docs"}`, true)
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("zip: %d %s", w.Code, w.Body.String())
+	}
+	if cd := w.Header().Get("Content-Disposition"); !strings.Contains(cd, "docs.zip") {
+		t.Fatalf("zip name should be current dir: %q", cd)
+	}
+	// form-encoded request (browser streaming download) works too
+	freq := httptest.NewRequest("POST", "/api/zip", strings.NewReader("dir=%2F%E7%9B%AE%E5%BD%95&paths=%2Fdir&paths=%2Ftop.txt"))
+	freq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	freq.SetBasicAuth("admin", "pass")
+	fw := httptest.NewRecorder()
+	srv.ServeHTTP(fw, freq)
+	if fw.Code != 200 || !strings.Contains(fw.Header().Get("Content-Disposition"), "%E7%9B%AE%E5%BD%95.zip") {
+		t.Fatalf("form zip: %d %q", fw.Code, fw.Header().Get("Content-Disposition"))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]string{}
+	for _, f := range zr.File {
+		if !strings.HasSuffix(f.Name, "/") && f.Method != zip.Store {
+			t.Fatalf("zip should store files uncompressed: %s method=%d", f.Name, f.Method)
+		}
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		names[f.Name] = string(b)
+	}
+	for _, want := range []string{"dir/", "dir/a.txt", "dir/sub/", "dir/sub/b.txt", "dir/.hidden.txt", "top.txt"} {
+		if _, ok := names[want]; !ok {
+			t.Fatalf("zip missing %q: %v", want, names)
+		}
+	}
+	if names["dir/sub/b.txt"] != "B" || names["top.txt"] != "T" {
+		t.Fatalf("zip content: %v", names)
+	}
+	// guest cannot read hidden entries, and .Trash / traversal are rejected
+	w = zipReq(`{"paths":["/.secret"]}`, false)
+	if w.Code != 404 {
+		t.Fatalf("guest hidden zip: %d", w.Code)
+	}
+	if w = zipReq(`{"paths":["/../secret"]}`, true); w.Code != 400 {
+		t.Fatalf("traversal zip: %d", w.Code)
+	}
+	if w = zipReq(`{"paths":["/.Trash"]}`, true); w.Code != 400 {
+		t.Fatalf("trash zip: %d", w.Code)
+	}
+}
+
+func TestLoginBanPersists(t *testing.T) {
+	root := t.TempDir()
+	confPath := filepath.Join(t.TempDir(), "webd.conf")
+	os.WriteFile(confPath, []byte("# keep me\nWebd.Root \""+root+"\"\nWebd.User rl admin pass\n"), 0644)
+	cfg := &Config{Root: root, Path: confPath, Guest: PermR, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL}}}
+	srv := newServer(cfg)
+
+	login := func(s *Server, pass string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/login", strings.NewReader("user=admin&pass="+pass))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		return w
+	}
+	for i := 0; i < 2; i++ {
+		if w := login(srv, "bad"); w.Code != 401 {
+			t.Fatalf("fail #%d: %d %s", i+1, w.Code, w.Body)
+		}
+	}
+	w := login(srv, "bad")
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "banned") {
+		t.Fatalf("3rd fail should ban: %d %s", w.Code, w.Body)
+	}
+	b, _ := os.ReadFile(confPath)
+	if !strings.Contains(string(b), "Webd.Ban 192.0.2.1 ") || !strings.Contains(string(b), "# keep me") {
+		t.Fatalf("ban not written to config:\n%s", b)
+	}
+	// even correct credentials and downloads are blocked while banned
+	if w := login(srv, "pass"); w.Code != 403 {
+		t.Fatalf("banned login: %d", w.Code)
+	}
+	// simulated restart: reload config and verify ban is still active
+	cfg2 := &Config{Guest: PermR, Bans: map[string]int64{}}
+	if err := loadConfigFile(cfg2, confPath); err != nil {
+		t.Fatal(err)
+	}
+	cfg2.Root, cfg2.Path = root, confPath
+	srv2 := newServer(cfg2)
+	if !srv2.isBanned("192.0.2.1") {
+		t.Fatal("ban not restored after restart")
+	}
+	// after ban expiry it is removed from the config file
+	srv2.mu.Lock()
+	srv2.bans["192.0.2.1"] = time.Now().Add(-time.Second)
+	srv2.saveBansLocked()
+	srv2.mu.Unlock()
+	if srv2.isBanned("192.0.2.1") {
+		t.Fatal("expired ban still active")
+	}
+	b, _ = os.ReadFile(confPath)
+	if strings.Contains(string(b), "Webd.Ban") {
+		t.Fatalf("expired ban left in config:\n%s", b)
+	}
+}
+
+func TestCleanTempUploads(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "sub"), 0755)
+	os.MkdirAll(filepath.Join(root, ".Trash"), 0755)
+	os.WriteFile(filepath.Join(root, ".webd-upload-111"), []byte("x"), 0644)
+	os.WriteFile(filepath.Join(root, "sub", ".webd-upload-222"), []byte("x"), 0644)
+	os.WriteFile(filepath.Join(root, "sub", "keep.txt"), []byte("keep"), 0644)
+	os.WriteFile(filepath.Join(root, ".Trash", ".webd-upload-333"), []byte("keep"), 0644)
+	n := cleanTempUploads(root)
+	if n != 2 {
+		t.Fatalf("cleaned %d, want 2", n)
+	}
+	for _, gone := range []string{".webd-upload-111", "sub/.webd-upload-222"} {
+		if _, err := os.Stat(filepath.Join(root, gone)); !os.IsNotExist(err) {
+			t.Fatalf("%s not removed", gone)
+		}
+	}
+	for _, keep := range []string{"sub/keep.txt", ".Trash/.webd-upload-333"} {
+		if _, err := os.Stat(filepath.Join(root, keep)); err != nil {
+			t.Fatalf("%s should be kept: %v", keep, err)
+		}
+	}
+}
+
+func TestDownloadStats(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello world"), 0644)
+	cfg := &Config{Root: root, Guest: PermR, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL}}}
+	srv := newServer(cfg)
+
+	// live connection: ip/user/file/speed + history
+	id := srv.stats.begin("192.168.1.9", "", "a.txt", 11)
+	srv.stats.add(id, 6)
+	srv.stats.sample()
+	snap := srv.stats.snapshot()
+	if len(snap.Downloads) != 1 {
+		t.Fatalf("active downloads: %+v", snap)
+	}
+	d := snap.Downloads[0]
+	if d.IP != "192.168.1.9" || d.User != "" || d.File != "a.txt" || d.Speed <= 0 || d.Bytes != 6 || d.Total != 11 {
+		t.Fatalf("download view: %+v", d)
+	}
+	if snap.Total <= 0 || snap.Peak != snap.Total || snap.Hist[len(snap.Hist)-1] != snap.Total {
+		t.Fatalf("speed totals: %+v", snap)
+	}
+	srv.stats.end(id)
+	if len(srv.stats.snapshot().Downloads) != 0 {
+		t.Fatal("finished download still listed")
+	}
+
+	// real download goes through the counting writer
+	req := httptest.NewRequest("GET", "/a.txt", nil)
+	req.SetBasicAuth("admin", "pass")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != 200 || w.Body.String() != "hello world" {
+		t.Fatalf("download: %d %q", w.Code, w.Body)
+	}
+	srv.stats.sample()
+	snap = srv.stats.snapshot()
+	if len(snap.Downloads) != 0 || snap.Total <= 0 || snap.Hist[len(snap.Hist)-1] != snap.Total {
+		t.Fatalf("after download sample: %+v", snap)
+	}
+}
+
+func TestImageTypes(t *testing.T) {
+	want := map[string]string{
+		"a.png": "image/png", "a.JPG": "image/jpeg", "a.jpeg": "image/jpeg",
+		"a.gif": "image/gif", "a.webp": "image/webp", "a.avif": "image/avif",
+		"a.bmp": "image/bmp", "a.ico": "image/x-icon",
+	}
+	for name, ct := range want {
+		if got := contentTypeOf(name); got != ct {
+			t.Fatalf("%s: got %q want %q", name, got, ct)
+		}
+	}
+}
