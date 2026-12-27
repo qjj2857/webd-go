@@ -106,7 +106,10 @@ type failRec struct {
 	at time.Time
 }
 
-const loginFailWindow = 10 * time.Minute
+const (
+	loginFailWindow    = 10 * time.Minute
+	basicFailThreshold = 30
+)
 
 type Server struct {
 	cfg      *Config
@@ -118,6 +121,7 @@ type Server struct {
 	sessions map[string]session
 	bans     map[string]time.Time
 	fails    map[string]failRec
+	bfail    map[string]failRec
 }
 
 func newServer(cfg *Config) *Server {
@@ -129,6 +133,7 @@ func newServer(cfg *Config) *Server {
 		sessions: map[string]session{},
 		bans:     map[string]time.Time{},
 		fails:    map[string]failRec{},
+		bfail:    map[string]failRec{},
 	}
 	s.rootReal = cfg.Root
 	if rp, err := filepath.EvalSymlinks(cfg.Root); err == nil {
@@ -163,6 +168,7 @@ func (s *Server) isBanned(ip string) bool {
 	// Ban expired: remove it from memory and from the config file.
 	delete(s.bans, ip)
 	delete(s.fails, ip)
+	delete(s.bfail, ip)
 	s.saveBansLocked()
 	return false
 }
@@ -198,9 +204,45 @@ func (s *Server) recordFail(ip string) bool {
 	return false
 }
 
+// recordBasicFail counts wrong Basic Auth credentials separately from the web
+// login counter: a much higher threshold stops password brute-forcing scripts
+// without letting a single stale device lock out a shared NAT address.
+func (s *Server) recordBasicFail(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if until, ok := s.bans[ip]; ok && now.Before(until) {
+		return true
+	}
+	f := s.bfail[ip]
+	if now.Sub(f.at) > loginFailWindow {
+		f = failRec{}
+	}
+	f.n++
+	f.at = now
+	if f.n >= basicFailThreshold {
+		s.bans[ip] = now.Add(time.Hour)
+		delete(s.bfail, ip)
+		delete(s.fails, ip)
+		s.saveBansLocked()
+		dlog("ban ip %s for 1 hour (%d failed basic auth attempts)", ip, basicFailThreshold)
+		return true
+	}
+	s.bfail[ip] = f
+	if len(s.bfail) > 64 {
+		for k, v := range s.bfail {
+			if now.Sub(v.at) > loginFailWindow {
+				delete(s.bfail, k)
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) clearFail(ip string) {
 	s.mu.Lock()
 	delete(s.fails, ip)
+	delete(s.bfail, ip)
 	s.mu.Unlock()
 }
 
@@ -211,7 +253,8 @@ func (s *Server) saveBansLocked() {
 		return
 	}
 	data, err := os.ReadFile(s.cfg.Path)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil {
+		// Never create a config file that did not exist; keep the ban in memory only.
 		dlog("save bans: read %s: %v", s.cfg.Path, err)
 		return
 	}
@@ -270,6 +313,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Frame-Options", "DENY")
 			w.Write(indexHTML)
 			return
 		}
@@ -344,17 +388,16 @@ func passEqual(a, b string) bool {
 }
 
 func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
-	if name, pass, ok := r.BasicAuth(); ok {
+	if name, pass, ok := r.BasicAuth(); ok && len(s.cfg.Users) > 0 {
 		for _, u := range s.cfg.Users {
 			if u.Name == name && passEqual(u.Pass, pass) {
 				s.clearFail(clientIP(r))
 				return u.Perms, name, true, false
 			}
 		}
-		// Wrong Basic credentials are rejected but never count toward the login
-		// ban, otherwise a stale device/script with old credentials could lock
-		// out the whole NAT/IP.
-		dlog("basic auth failed: user=%q ip=%s", name, clientIP(r))
+		ip := clientIP(r)
+		s.recordBasicFail(ip)
+		dlog("basic auth failed: user=%q ip=%s", name, ip)
 		return 0, "", false, true
 	}
 	if c, err := r.Cookie("u"); err == nil && c.Value != "" {
@@ -722,14 +765,19 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// Editor save with a chosen encoding: body is UTF-8 text, convert before writing.
 	var body io.Reader = r.Body
 	if encName := r.URL.Query().Get("enc"); encName != "" && r.Method == http.MethodPut {
-		data, err := io.ReadAll(io.LimitReader(r.Body, maxEditSize+1))
+		r.Body = http.MaxBytesReader(w, r.Body, maxEditSize+1)
+		data, err := io.ReadAll(r.Body)
 		if err != nil || len(data) > maxEditSize {
 			httpErr(w, 413, "file too large")
 			return
 		}
-		out, _, ok := encodeText(string(data), encName)
+		out, _, lossy, ok := encodeText(string(data), encName)
 		if !ok {
 			httpErr(w, 400, "unsupported encoding")
+			return
+		}
+		if lossy {
+			httpErr(w, 400, "text contains characters not representable in the selected encoding")
 			return
 		}
 		body = bytes.NewReader(out)
@@ -854,6 +902,15 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 		if !seen[rel] {
 			seen[rel] = true
 			items = append(items, item{rel, full})
+		}
+	}
+	// Walk the resolved target for links/junctions, otherwise WalkDir treats a
+	// linked directory as a 0-byte file and produces an empty archive. resolve()
+	// above already verified that the target stays inside the root and is not
+	// private.
+	for i := range items {
+		if rp, err := filepath.EvalSymlinks(items[i].full); err == nil {
+			items[i].full = rp
 		}
 	}
 	name := "webd.zip"
@@ -1055,7 +1112,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 405, "method not allowed")
 		return
 	}
-	_ = r.ParseForm()
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := r.ParseForm(); err != nil {
+		httpErr(w, 400, "bad request")
+		return
+	}
 	ip := clientIP(r)
 	user, pass := r.PostFormValue("user"), r.PostFormValue("pass")
 	for _, u := range s.cfg.Users {

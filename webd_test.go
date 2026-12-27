@@ -204,11 +204,13 @@ func TestHTTPFlow(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "webd") {
 		t.Fatalf("index: %d", w.Code)
 	}
+	if w.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatal("page should deny framing")
+	}
 	// bad range / nonexistent
 	if w = do("GET", "/nope", "", "", "", nil); w.Code != 404 {
 		t.Fatalf("missing: %d", w.Code)
 	}
-	io.Copy(io.Discard, w.Body)
 }
 
 func TestPathSafety(t *testing.T) {
@@ -410,6 +412,33 @@ func TestZipDownload(t *testing.T) {
 	}
 	if w = zipReq(`{"paths":["/.Trash"]}`, true); w.Code != 400 {
 		t.Fatalf("trash zip: %d", w.Code)
+	}
+	// zipping a linked/junction directory must include its content, not an empty entry
+	os.MkdirAll(filepath.Join(root, "realdir"), 0755)
+	os.WriteFile(filepath.Join(root, "realdir", "inside.txt"), []byte("IN"), 0644)
+	if err := makeDirLink(filepath.Join(root, "linkdir"), filepath.Join(root, "realdir")); err != nil {
+		t.Logf("zip link dir check skipped (no symlink/junction support): %v", err)
+	} else {
+		w := zipReq(`{"paths":["/linkdir"]}`, true)
+		if w.Code != 200 {
+			t.Fatalf("zip link dir: %d %s", w.Code, w.Body)
+		}
+		lzr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := ""
+		for _, f := range lzr.File {
+			if f.Name == "linkdir/inside.txt" {
+				rc, _ := f.Open()
+				b, _ := io.ReadAll(rc)
+				rc.Close()
+				found = string(b)
+			}
+		}
+		if found != "IN" {
+			t.Fatalf("zip link dir content: %q", found)
+		}
 	}
 }
 
@@ -755,6 +784,131 @@ func TestAccessURLs(t *testing.T) {
 	}
 	if !has9400 {
 		t.Fatalf("per-spec port missing: %v", got)
+	}
+}
+
+func TestBasicAuthBruteForceLimit(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "file.txt"), []byte("hi"), 0644)
+	confPath := filepath.Join(t.TempDir(), "webd.conf")
+	os.WriteFile(confPath, []byte("Webd.User rl admin secret\n"), 0644)
+	cfg := &Config{Root: root, Path: confPath, Guest: PermR, Users: []User{{Name: "admin", Pass: "secret", Perms: PermR | PermL}}}
+	srv := newServer(cfg)
+	do := func(user, pass string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/file.txt", nil)
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	for i := 0; i < basicFailThreshold-1; i++ {
+		if w := do("admin", "wrong"); w.Code == 200 {
+			t.Fatalf("wrong basic #%d succeeded", i+1)
+		}
+	}
+	if srv.isBanned("192.0.2.1") {
+		t.Fatal("banned below threshold")
+	}
+	// a successful Basic request clears the counter
+	if w := do("admin", "secret"); w.Code != 200 {
+		t.Fatalf("correct basic: %d", w.Code)
+	}
+	if len(srv.bfail) != 0 {
+		t.Fatalf("basic failure counter not cleared: %v", srv.bfail)
+	}
+	for i := 0; i < basicFailThreshold-1; i++ {
+		do("admin", "wrong")
+	}
+	if srv.isBanned("192.0.2.1") {
+		t.Fatal("banned before threshold")
+	}
+	do("admin", "wrong")
+	if !srv.isBanned("192.0.2.1") {
+		t.Fatal("30 wrong Basic attempts should ban the IP")
+	}
+	if b, _ := os.ReadFile(confPath); !strings.Contains(string(b), "Webd.Ban") {
+		t.Fatalf("ban not persisted:\n%s", b)
+	}
+}
+
+func TestGuestWithBasicHeaderAndLoginBodyLimit(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "file.txt"), []byte("hi"), 0644)
+	// no users configured: a stray Authorization header must fall back to guest permissions
+	cfg := &Config{Root: root, Guest: PermR | PermL}
+	srv := newServer(cfg)
+	req := httptest.NewRequest("GET", "/api/list?path=/", nil)
+	req.SetBasicAuth("stale", "creds")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "file.txt") {
+		t.Fatalf("guest list with Basic header: %d %s", w.Code, w.Body)
+	}
+	// login body is capped; oversized body gets 400 without counting a failure
+	srv2 := newServer(&Config{Root: root, Guest: PermR, Users: []User{{Name: "admin", Pass: "pw", Perms: PermR}}})
+	big := strings.Repeat("a", 3<<20)
+	req = httptest.NewRequest("POST", "/api/login", strings.NewReader("user=admin&pass=pw&pad="+big))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w = httptest.NewRecorder()
+	srv2.ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("oversized login: %d", w.Code)
+	}
+	if srv2.isBanned("192.0.2.1") || len(srv2.fails) != 0 {
+		t.Fatal("oversized login counted as failure")
+	}
+}
+
+func TestNoConfigCreationAndLossyEncoding(t *testing.T) {
+	root := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "missing.conf")
+	srv := newServer(&Config{Root: root, Path: missing, Users: []User{{Name: "admin", Pass: "pw", Perms: PermR | PermL}}})
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest("POST", "/api/login", strings.NewReader("user=admin&pass=bad"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if i == 2 && w.Code != 403 {
+			t.Fatalf("3rd bad login: %d", w.Code)
+		}
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("config file was created: %v", err)
+	}
+	if !srv.isBanned("192.0.2.1") {
+		t.Fatal("ban should still be active in memory")
+	}
+	if _, _, lossy, ok := encodeText("中文", "gbk"); !ok || lossy {
+		t.Fatal("GBK should encode Chinese without loss")
+	}
+	if _, _, lossy, ok := encodeText("emoji 😀", "gbk"); !ok || !lossy {
+		t.Fatal("GBK should report lossy encoding for emoji")
+	}
+	if _, _, lossy, ok := encodeText("x", "nope"); ok || lossy {
+		t.Fatal("unknown encoding should be unsupported")
+	}
+}
+
+func TestPaceLimiter(t *testing.T) {
+	if newPace(0) != nil {
+		t.Fatal("zero rate should disable pacing")
+	}
+	p := newPace(1000) // 1000 B/s
+	if d := p.take(100); d > time.Millisecond {
+		t.Fatalf("first take should not wait, got %v", d)
+	}
+	d := p.take(100)
+	if d < 80*time.Millisecond || d > 150*time.Millisecond {
+		t.Fatalf("take wait = %v, want ~100ms", d)
+	}
+	var buf bytes.Buffer
+	lw := newLimitWriter(&buf, newPace(1<<20), nil)
+	payload := bytes.Repeat([]byte("x"), 30000)
+	n, err := lw.Write(payload)
+	if err != nil || n != len(payload) || buf.Len() != len(payload) {
+		t.Fatalf("limitWriter: n=%d err=%v len=%d", n, err, buf.Len())
 	}
 }
 

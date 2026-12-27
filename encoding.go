@@ -91,32 +91,32 @@ func decodeText(data []byte, enc string) (string, string, bool) {
 }
 
 // encodeText converts UTF-8 text (from the editor) to the target encoding.
-func encodeText(s, enc string) ([]byte, string, bool) {
+// It returns the bytes, canonical encoding name, whether the target encoding
+// cannot represent some characters (lossy), and whether the encoding is
+// supported. Lossy conversions are reported instead of silently writing '?'.
+func encodeText(s, enc string) ([]byte, string, bool, bool) {
 	enc = normEnc(enc)
 	if enc == "" {
-		return nil, "", false
+		return nil, "", false, false
 	}
 	in := []byte(s)
-	encObj := func(e encoding.Encoding) *encoding.Encoder {
-		return encoding.ReplaceUnsupported(e.NewEncoder())
-	}
 	switch enc {
 	case "utf-8":
-		return in, enc, true
+		return in, enc, false, true
 	case "utf-8-bom":
-		return append([]byte{0xEF, 0xBB, 0xBF}, in...), enc, true
+		return append([]byte{0xEF, 0xBB, 0xBF}, in...), enc, false, true
 	case "utf-16le":
 		out, err := unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM).NewEncoder().Bytes(in)
 		if err != nil {
-			return nil, enc, false
+			return nil, enc, true, true
 		}
-		return append([]byte{0xFF, 0xFE}, out...), enc, true
+		return append([]byte{0xFF, 0xFE}, out...), enc, false, true
 	case "utf-16be":
 		out, err := unicode.UTF16(unicode.BigEndian, unicode.IgnoreBOM).NewEncoder().Bytes(in)
 		if err != nil {
-			return nil, enc, false
+			return nil, enc, true, true
 		}
-		return append([]byte{0xFE, 0xFF}, out...), enc, true
+		return append([]byte{0xFE, 0xFF}, out...), enc, false, true
 	}
 	var e encoding.Encoding
 	switch enc {
@@ -127,9 +127,10 @@ func encodeText(s, enc string) ([]byte, string, bool) {
 	case "big5":
 		e = traditionalchinese.Big5
 	}
-	out, err := encObj(e).Bytes(in)
+	out, err := e.NewEncoder().Bytes(in)
 	if err != nil {
-		return nil, enc, false
+		// Unsupported runes: report as lossy rather than replacing with '?'.
+		return nil, enc, true, true
 	}
-	return out, enc, true
+	return out, enc, false, true
 }

@@ -920,7 +920,7 @@ async function openEditor(en) {
     try {
       const r = await fetch(currentRawUrl(en.name) + '?enc=' + encodeURIComponent(encSave.value), {method:'PUT', headers:{'Content-Type':'text/plain; charset=utf-8'}, body:ta.value});
       let j = {}; try { j = await r.json(); } catch {}
-      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      if (!r.ok) throw new Error((j.error || '').includes('not representable') ? '所选编码无法表示部分字符，请改用 UTF-8 保存或删除相关字符' : (j.error || ('HTTP ' + r.status)));
       curEnc = encSave.value; encRead.value = curEnc;
       dirty = false; updateStats(); toast('已保存（' + encSave.options[encSave.selectedIndex].text + '）', 'ok');
       saving = false; if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '保存'; }
@@ -961,7 +961,12 @@ async function openQR() {
     img.src = '/api/qr.png?url=' + encodeURIComponent(url) + '&t=' + Date.now();
   }
   img.onerror = () => { urlText.textContent = '二维码生成失败'; };
-  copy.onclick = async () => { try { await navigator.clipboard.writeText(url); toast('已复制链接', 'ok'); } catch { inp.select(); document.execCommand('copy'); toast('已复制链接', 'ok'); } };
+  copy.onclick = async () => {
+    let ok = false;
+    try { await navigator.clipboard.writeText(url); ok = true; } catch {}
+    if (!ok) { try { inp.select(); ok = document.execCommand('copy'); } catch {} }
+    toast(ok ? '已复制链接' : '复制失败，请手动选择复制', ok ? 'ok' : 'err');
+  };
 }
 $('btnQr').innerHTML = SVG.qr; $('btnQr').onclick = openQR;
 
