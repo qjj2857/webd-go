@@ -27,11 +27,18 @@ func main() {
 	initDebug(cfg)
 	dlog("startup: root=%s listen=%v users=%d guest=%s maxSpeed=%d maxConnSpeed=%d",
 		cfg.Root, cfg.Listen, len(cfg.Users), cfg.Guest, cfg.MaxSpeed, cfg.MaxConnSpeed)
+	startedAt := time.Now()
 	_ = os.MkdirAll(filepath.Join(cfg.Root, ".Trash"), 0755)
-	if n := cleanTempUploads(cfg.Root); n > 0 {
-		fmt.Printf("webd-go: cleaned %d leftover upload temp file(s)\n", n)
-		dlog("cleaned %d leftover upload temp file(s)", n)
-	}
+	// Clean leftovers from a previous crash in the background so a huge or
+	// network-mounted share tree does not delay the listener. Only files older
+	// than this process start are removed, so an upload already in progress on
+	// this run can never be touched.
+	go func() {
+		if n := cleanTempUploadsBefore(cfg.Root, startedAt); n > 0 {
+			fmt.Printf("webd-go: cleaned %d leftover upload temp file(s)\n", n)
+			dlog("cleaned %d leftover upload temp file(s)", n)
+		}
+	}()
 
 	srv := newServer(cfg)
 	go srv.stats.run()
@@ -41,7 +48,7 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
-		hs := &http.Server{Handler: srv, ReadHeaderTimeout: 15 * time.Second}
+		hs := &http.Server{Handler: srv, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 		srvs = append(srvs, hs)
 		go func() {
 			if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {

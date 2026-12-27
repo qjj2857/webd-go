@@ -44,6 +44,12 @@ func TestParsers(t *testing.T) {
 	if normalizeListen("9212") != ":9212" || normalizeListen("[::]:9212,Dual") != "[::]:9212" {
 		t.Fatal("normalizeListen")
 	}
+	if isTrash(".trash") != (runtime.GOOS == "windows") {
+		t.Fatalf("isTrash(.trash) on %s", runtime.GOOS)
+	}
+	if !isTrash(".Trash/sub") {
+		t.Fatal("isTrash(.Trash/sub)")
+	}
 	for _, bad := range []string{"a\x01b", "a\tb", "a:b", "a<b", "CON", "name.", "name "} {
 		if validWinName(bad) {
 			t.Fatalf("validWinName(%q) should be false", bad)
@@ -578,6 +584,18 @@ func TestCleanTempUploads(t *testing.T) {
 			t.Fatalf("%s should be kept: %v", keep, err)
 		}
 	}
+	// cutoff protects temp files modified at/after the cutoff (current run)
+	recent := filepath.Join(root, "sub", ".webd-upload-recent")
+	os.WriteFile(recent, []byte("x"), 0644)
+	if n := cleanTempUploadsBefore(root, time.Now().Add(-time.Minute)); n != 0 {
+		t.Fatalf("cutoff cleanup removed %d recent file(s)", n)
+	}
+	if _, err := os.Stat(recent); err != nil {
+		t.Fatalf("recent temp file removed: %v", err)
+	}
+	if n := cleanTempUploadsBefore(root, time.Now().Add(time.Minute)); n != 1 {
+		t.Fatalf("stale cleanup removed %d, want 1", n)
+	}
 }
 
 func TestDownloadStats(t *testing.T) {
@@ -917,12 +935,68 @@ func TestStaticSiteHosting(t *testing.T) {
 			t.Fatalf("GET %s: %d %q", path, w.Code, w.Header().Get("Content-Type"))
 		}
 	}
+	// SVG is sandboxed so inline scripts cannot run in the webd origin
+	if w := do("GET", "/site/logo.svg"); w.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("svg CSP = %q, want sandbox", w.Header().Get("Content-Security-Policy"))
+	}
 	// directory without index is still 404; html is not editable via ?text
 	if w := do("GET", "/empty/"); w.Code != 404 {
 		t.Fatalf("empty dir: %d", w.Code)
 	}
 	if w := do("GET", "/site/index.html?text"); w.Code != 415 {
 		t.Fatalf("html text preview: %d", w.Code)
+	}
+	// //evil.com must redirect to the cleaned in-root path, not //evil.com/
+	os.MkdirAll(filepath.Join(root, "evil.com"), 0755)
+	req := httptest.NewRequest("GET", "http://127.0.0.1:9212//evil.com", nil)
+	rw := httptest.NewRecorder()
+	srv.ServeHTTP(rw, req)
+	if rw.Code != 301 || rw.Header().Get("Location") != "/evil.com/" {
+		t.Fatalf("open redirect: %d %q", rw.Code, rw.Header().Get("Location"))
+	}
+}
+
+func TestRenameEdgeCases(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "dir", "sub"), 0755)
+	os.WriteFile(filepath.Join(root, "foo.txt"), []byte("x"), 0644)
+	srv := newServer(&Config{Root: root, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}})
+	do := func(target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", target+"?rename", strings.NewReader(body))
+		req.SetBasicAuth("admin", "pass")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	// moving a folder into its own subtree is a client error, not HTTP 500
+	if w := do("/dir", "/dir/sub/moved"); w.Code != 400 {
+		t.Fatalf("rename dir into itself: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(root, "dir", "sub")); err != nil {
+		t.Fatalf("source dir should remain: %v", err)
+	}
+	// overlong destination names are rejected instead of silently truncated
+	if w := do("/foo.txt", "/"+strings.Repeat("a", 5000)); w.Code != 413 {
+		t.Fatalf("overlong rename: %d %s", w.Code, w.Body)
+	}
+	// Windows: case-only rename must succeed and update the on-disk casing
+	if runtime.GOOS == "windows" {
+		if w := do("/foo.txt", "Foo.txt"); w.Code != 200 {
+			t.Fatalf("case-only rename: %d %s", w.Code, w.Body)
+		}
+		des, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, d := range des {
+			if d.Name() == "Foo.txt" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("case-only rename did not update filename casing")
+		}
 	}
 }
 
@@ -1055,8 +1129,11 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 	root := t.TempDir()
 	cfg := &Config{Root: root, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
 	srv := newServer(cfg)
-	do := func(method, target, origin string, auth bool, body string) *httptest.ResponseRecorder {
+	do := func(method, target, origin, host string, auth bool, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if host != "" {
+			req.Host = host
+		}
 		if origin != "" {
 			req.Header.Set("Origin", origin)
 		}
@@ -1068,21 +1145,42 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 		return w
 	}
 	// cross-site browser POST/PUT is rejected
-	if w := do("PUT", "/evil.txt", "http://evil.example", true, "x"); w.Code != 403 {
+	if w := do("PUT", "/evil.txt", "http://evil.example", "example.com", true, "x"); w.Code != 403 {
 		t.Fatalf("cross-origin PUT: %d %s", w.Code, w.Body)
 	}
 	if _, err := os.Stat(filepath.Join(root, "evil.txt")); err == nil {
 		t.Fatal("cross-origin upload created a file")
 	}
-	// same-origin browser request (host example.com) and curl/wget (no Origin) work
-	if w := do("PUT", "/ok.txt", "http://example.com", true, "ok"); w.Code != 200 {
-		t.Fatalf("same-origin PUT: %d %s", w.Code, w.Body)
+	// DNS rebinding: Origin and Host both say evil.example (rebound to the LAN
+	// IP), but the Host is not an IP/localhost/own hostname -> reject the write.
+	if w := do("PUT", "/rebind.txt", "http://evil.example:9212", "evil.example:9212", true, "x"); w.Code != 403 {
+		t.Fatalf("DNS-rebinding PUT: %d %s", w.Code, w.Body)
 	}
-	if w := do("PUT", "/ok2.txt", "", true, "ok"); w.Code != 200 {
+	if _, err := os.Stat(filepath.Join(root, "rebind.txt")); err == nil {
+		t.Fatal("rebinding upload created a file")
+	}
+	// same-origin browser request on an IP literal or localhost works
+	for _, hp := range []string{"127.0.0.1:9212", "[::1]:9212", "localhost:9212"} {
+		if w := do("PUT", "/ok.txt", "http://"+hp, hp, true, "ok"); w.Code != 200 {
+			t.Fatalf("same-origin PUT via %s: %d %s", hp, w.Code, w.Body)
+		}
+	}
+	// curl/wget (no Origin header) keep working regardless of Host
+	if w := do("PUT", "/ok2.txt", "", "example.com", true, "ok"); w.Code != 200 {
 		t.Fatalf("no-origin PUT: %d %s", w.Code, w.Body)
 	}
 	// unknown /api POST returns 404 instead of being treated as an upload
-	if w := do("POST", "/api/unknown", "", false, ""); w.Code != 404 {
+	if w := do("POST", "/api/unknown", "", "", false, ""); w.Code != 404 {
 		t.Fatalf("unknown api: %d %s", w.Code, w.Body)
+	}
+	// API endpoints enforce their HTTP methods
+	if w := do("GET", "/api/zip", "", "", true, ""); w.Code != 405 {
+		t.Fatalf("GET zip: %d %s", w.Code, w.Body)
+	}
+	if w := do("POST", "/api/list?path=/", "", "", true, ""); w.Code != 405 {
+		t.Fatalf("POST list: %d %s", w.Code, w.Body)
+	}
+	if w := do("POST", "/api/lanip", "", "", false, ""); w.Code != 405 {
+		t.Fatalf("POST lanip: %d %s", w.Code, w.Body)
 	}
 }

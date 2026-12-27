@@ -3,3 +3,4 @@ webd.conf
 webd.log
 *.exe
 dist/
+.Trash/

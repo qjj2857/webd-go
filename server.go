@@ -108,13 +108,18 @@ func hiddenPath(rel string) bool {
 	return false
 }
 
-// isTrash reports whether rel points at the recycle bin (case-insensitive for Windows).
+// isTrash reports whether rel points at the recycle bin. On Windows the
+// comparison is case-insensitive because the filesystem is; on other systems
+// ".trash" is a distinct ordinary (hidden) directory, not the recycle bin.
 func isTrash(rel string) bool {
 	first := rel
 	if i := strings.IndexByte(rel, '/'); i >= 0 {
 		first = rel[:i]
 	}
-	return strings.EqualFold(first, ".Trash")
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(first, ".Trash")
+	}
+	return first == ".Trash"
 }
 
 type session struct {
@@ -383,6 +388,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write(qrJS)
 		return
 	case "/api/lanip":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			httpErr(w, 405, "method not allowed")
+			return
+		}
 		writeJSON(w, 200, map[string]string{"ip": lanIPFor(s.cfg)})
 		return
 	}
@@ -413,10 +422,30 @@ func sameOrigin(r *http.Request) bool {
 		return true
 	}
 	u, err := url.Parse(o)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	// Guard against DNS rebinding: after evil.example is rebound to the LAN IP,
+	// Origin and Host both become evil.example, so matching them is not enough.
+	// Browser writes are only accepted on IP literals, localhost or this
+	// machine's own hostname.
+	return writeHostAllowed(r.Host)
+}
+
+func writeHostAllowed(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil {
+		return true
+	}
+	hn, err := os.Hostname()
+	return err == nil && hn != "" && strings.EqualFold(host, hn)
 }
 
 func passEqual(a, b string) bool {
@@ -448,8 +477,13 @@ func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
 	if c, err := r.Cookie("u"); err == nil && c.Value != "" {
 		s.mu.Lock()
 		sess, ok := s.sessions[c.Value]
+		if ok && time.Now().After(sess.exp) {
+			// Drop expired sessions lazily so they do not accumulate forever.
+			delete(s.sessions, c.Value)
+			ok = false
+		}
 		s.mu.Unlock()
-		if ok && time.Now().Before(sess.exp) {
+		if ok {
 			return sess.perms, sess.user, true, false
 		}
 	}
@@ -492,18 +526,31 @@ func httpPathErr(w http.ResponseWriter, code int) {
 
 // cleanTempUploads removes leftover ".webd-upload-*" files from uploads interrupted by a crash.
 func cleanTempUploads(root string) int {
+	return cleanTempUploadsBefore(root, time.Time{})
+}
+
+// cleanTempUploadsBefore removes leftover ".webd-upload-*" files last modified
+// before cutoff. A zero cutoff removes matching files regardless of age. The
+// startup cleanup passes the process start time so a background scan can never
+// delete temp files created by uploads in the current run.
+func cleanTempUploadsBefore(root string, cutoff time.Time) int {
 	n := 0
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if p != root && strings.EqualFold(d.Name(), ".Trash") {
+			if p != root && isTrash(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if d.Type().IsRegular() && strings.HasPrefix(d.Name(), ".webd-upload-") {
+			if !cutoff.IsZero() {
+				if info, ierr := d.Info(); ierr != nil || !info.ModTime().Before(cutoff) {
+					return nil
+				}
+			}
 			if os.Remove(p) == nil {
 				n++
 			}
@@ -634,6 +681,10 @@ type listEntry struct {
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		httpErr(w, 405, "method not allowed")
+		return
+	}
 	perm, user, logged, _ := s.auth(r)
 	qp := r.URL.Query().Get("path")
 	if qp == "" {
@@ -726,10 +777,10 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		// Static site hosting: redirect to the trailing-slash URL so relative
 		// links resolve inside the directory, then serve index.html/index.htm.
 		if !strings.HasSuffix(r.URL.Path, "/") {
-			loc := r.URL.Path + "/"
-			if r.URL.RawQuery != "" {
-				loc += "?" + r.URL.RawQuery
-			}
+			// Build from the cleaned relative path, never from r.URL.Path:
+			// a request for //evil.com would otherwise redirect to //evil.com/
+			// (scheme-relative URL -> open redirect to an external host).
+			loc := (&url.URL{Path: "/" + rel + "/", RawQuery: r.URL.RawQuery}).String()
 			http.Redirect(w, r, loc, http.StatusMovedPermanently)
 			return
 		}
@@ -763,6 +814,12 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentTypeOf(rel))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if extOf(rel) == "svg" {
+		// SVG may contain inline scripts that would run in the webd origin on
+		// direct navigation. A sandbox CSP blocks script execution while still
+		// letting the file work as an <img>/CSS asset in static sites.
+		w.Header().Set("Content-Security-Policy", "sandbox")
+	}
 	w.Header().Set("ETag", fmt.Sprintf("\"%x-%x\"", st.ModTime().UnixNano(), st.Size()))
 	var rw http.ResponseWriter = w
 	if r.Method != http.MethodHead && (s.cfg.MaxSpeed > 0 || s.cfg.MaxConnSpeed > 0) {
@@ -939,6 +996,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 // handleZip streams selected files/folders as a zip archive (folders recursively).
 func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpErr(w, 405, "method not allowed")
+		return
+	}
 	perm, user, _, _ := s.auth(r)
 	if !perm.Has(PermR) {
 		httpErr(w, 403, "no read permission")
@@ -1162,13 +1223,22 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 
 	case q.Has("rename"):
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
+		if err != nil {
+			httpErr(w, 400, "bad request")
+			return
+		}
+		if len(body) > 4096 {
+			httpErr(w, 413, "destination too long")
+			return
+		}
 		dst := strings.TrimSpace(string(body))
 		if dst == "" {
 			httpErr(w, 400, "empty destination")
 			return
 		}
-		if _, err := os.Stat(full); err != nil {
+		srcInfo, err := os.Stat(full)
+		if err != nil {
 			httpErr(w, 404, "source not found")
 			return
 		}
@@ -1189,13 +1259,28 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(200)
 			return
 		}
-		if _, err := os.Stat(dfull); err == nil {
-			httpErr(w, 409, "destination exists")
-			return
+		// On Windows paths are case-insensitive, so Stat(dfull) for a case-only
+		// rename (foo.txt -> Foo.txt) finds the source itself and would return
+		// "destination exists". Skip the existence check and let os.Rename
+		// update the on-disk name casing.
+		caseOnly := runtime.GOOS == "windows" && strings.EqualFold(rel, drel)
+		if !caseOnly {
+			if _, err := os.Stat(dfull); err == nil {
+				httpErr(w, 409, "destination exists")
+				return
+			}
 		}
 		if st, err := os.Stat(filepath.Dir(dfull)); err != nil || !st.IsDir() {
 			httpErr(w, 404, "destination directory not found")
 			return
+		}
+		if srcInfo.IsDir() {
+			// Moving a directory into itself or its own subtree can never work;
+			// report a client error instead of an internal error from os.Rename.
+			if inside, err := filepath.Rel(full, dfull); err == nil && inside != "." && inside != ".." && !strings.HasPrefix(inside, ".."+string(os.PathSeparator)) {
+				httpErr(w, 400, "cannot move a folder into itself")
+				return
+			}
 		}
 		if err := os.Rename(full, dfull); err != nil {
 			internalErr(w, "rename "+rel+" -> "+drel, err)
@@ -1253,6 +1338,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 405, "method not allowed")
 		return
 	}
+	// The 4KB body limit does not bound time: a client could send headers and
+	// then stall forever. Put a read deadline around the form read.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if err := r.ParseForm(); err != nil {
 		httpErr(w, 400, "bad request")
