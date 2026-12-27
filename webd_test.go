@@ -1183,4 +1183,54 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 	if w := do("POST", "/api/lanip", "", "", false, ""); w.Code != 405 {
 		t.Fatalf("POST lanip: %d %s", w.Code, w.Body)
 	}
+
+	// Webd.Host: explicitly trusted external domain (DDNS / reverse proxy)
+	cfg2 := &Config{Root: root, Guest: PermR | PermL, Hosts: []string{"files.example.com"},
+		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
+	srv2 := newServer(cfg2)
+	do2 := func(method, target, origin, host string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader("ok"))
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		req.SetBasicAuth("admin", "pass")
+		w := httptest.NewRecorder()
+		srv2.ServeHTTP(w, req)
+		return w
+	}
+	// domain configured -> accepted (direct, with or without port)
+	for _, tc := range [][2]string{
+		{"http://files.example.com:9212", "files.example.com:9212"},
+		{"https://files.example.com", "files.example.com"},
+		{"http://FILES.example.com.", "FILES.example.com."},
+		// reverse proxy rewrites Host, Origin keeps the public domain
+		{"https://files.example.com", "127.0.0.1:9212"},
+	} {
+		if w := do2("PUT", "/site.txt", tc[0], tc[1]); w.Code != 200 {
+			t.Fatalf("trusted host PUT origin=%s host=%s: %d %s", tc[0], tc[1], w.Code, w.Body)
+		}
+	}
+	// unlisted domain (even when Origin == Host) and cross-site origins stay blocked
+	for _, tc := range [][2]string{
+		{"http://evil.example:9212", "evil.example:9212"},
+		{"http://evil.example", "files.example.com:9212"},
+		{"http://files.example.com.evil.example", "files.example.com.evil.example"},
+	} {
+		if w := do2("PUT", "/bad.txt", tc[0], tc[1]); w.Code != 403 {
+			t.Fatalf("untrusted origin=%s host=%s: %d %s", tc[0], tc[1], w.Code, w.Body)
+		}
+	}
+	// config file parsing of Webd.Host (repeatable and comma separated)
+	conf := filepath.Join(root, "hosts.conf")
+	if err := os.WriteFile(conf, []byte("Webd.Host a.example.com\nWebd.Host b.example.com:8080, c.example.com\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c3 := &Config{Bans: map[string]int64{}}
+	if err := loadConfigFile(c3, conf); err != nil {
+		t.Fatal(err)
+	}
+	if len(c3.Hosts) != 3 || c3.Hosts[0] != "a.example.com" || c3.Hosts[1] != "b.example.com:8080" || c3.Hosts[2] != "c.example.com" {
+		t.Fatalf("Webd.Host parse: %#v", c3.Hosts)
+	}
 }

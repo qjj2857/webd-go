@@ -343,7 +343,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 403, "too many failed login attempts, IP banned for 1 hour")
 		return
 	}
-	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && !sameOrigin(r) {
+	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && !sameOrigin(r, s.cfg.Hosts) {
 		dlog("reject cross-origin %s %s from %s", r.Method, r.URL.RequestURI(), r.Header.Get("Origin"))
 		httpErr(w, 403, "cross-origin request denied")
 		return
@@ -416,36 +416,65 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }
 
-func sameOrigin(r *http.Request) bool {
+func sameOrigin(r *http.Request, extraHosts []string) bool {
 	o := r.Header.Get("Origin")
 	if o == "" {
 		return true
 	}
 	u, err := url.Parse(o)
-	if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+	if err != nil || u.Host == "" {
 		return false
 	}
-	// Guard against DNS rebinding: after evil.example is rebound to the LAN IP,
-	// Origin and Host both become evil.example, so matching them is not enough.
-	// Browser writes are only accepted on IP literals, localhost or this
-	// machine's own hostname.
-	return writeHostAllowed(r.Host)
+	if strings.EqualFold(u.Host, r.Host) {
+		// Guard against DNS rebinding: after evil.example is rebound to the LAN
+		// IP, Origin and Host both become evil.example, so matching them is not
+		// enough. Browser writes are only accepted on IP literals, localhost,
+		// this machine's own hostname, or hostnames listed in Webd.Host.
+		return hostTrusted(r.Host, extraHosts)
+	}
+	// A reverse proxy/port forward may rewrite Host while the browser's Origin
+	// keeps the public name; accept that only when the Origin hostname was
+	// explicitly configured via Webd.Host.
+	return hostListed(u.Host, extraHosts)
 }
 
-func writeHostAllowed(hostport string) bool {
-	host := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		host = h
-	}
-	host = strings.TrimSuffix(host, ".")
+func hostTrusted(hostport string, extraHosts []string) bool {
+	host := hostOnly(hostport)
 	if host == "" {
 		return false
 	}
-	if strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil {
+	if host == "localhost" || net.ParseIP(host) != nil {
 		return true
 	}
-	hn, err := os.Hostname()
-	return err == nil && hn != "" && strings.EqualFold(host, hn)
+	if hn, err := os.Hostname(); err == nil && hn != "" && strings.EqualFold(host, hostOnly(hn)) {
+		return true
+	}
+	return hostListed(hostport, extraHosts)
+}
+
+func hostListed(hostport string, extraHosts []string) bool {
+	host := hostOnly(hostport)
+	if host == "" {
+		return false
+	}
+	for _, h := range extraHosts {
+		if hostOnly(h) == host {
+			return true
+		}
+	}
+	return false
+}
+
+// hostOnly strips the port, surrounding IPv6 brackets and a trailing dot, and
+// lowercases the hostname.
+func hostOnly(hostport string) string {
+	s := strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	}
+	return strings.ToLower(strings.TrimSuffix(s, "."))
 }
 
 func passEqual(a, b string) bool {

@@ -89,6 +89,10 @@ type Config struct {
 	MaxSpeed     int64
 	MaxConnSpeed int64
 	Bans         map[string]int64
+	// Hosts lists extra hostnames (e.g. a DDNS domain or a reverse-proxy public
+	// name) on which browser write requests are accepted, in addition to IP
+	// literals, localhost and this machine's hostname.
+	Hosts []string
 }
 
 // parseSize parses sizes like "2M", "200KB", "1.5G"; an optional trailing B is accepted.
@@ -196,6 +200,14 @@ func loadConfigFile(cfg *Config, path string) error {
 					cfg.Bans[toks[1]] = ts
 				}
 			}
+		case "webd.host":
+			for _, tok := range toks[1:] {
+				for _, h := range strings.Split(tok, ",") {
+					if h = strings.TrimSpace(h); h != "" {
+						cfg.Hosts = append(cfg.Hosts, h)
+					}
+				}
+			}
 		}
 	}
 	return sc.Err()
@@ -224,7 +236,7 @@ func loadConfig() (*Config, error) {
 	fs := flag.NewFlagSet("webd-go", flag.ContinueOnError)
 	var confPath, root, guest, browser string
 	var hide, debug, showHelp bool
-	var listens, users multiFlag
+	var listens, users, hosts multiFlag
 	fs.StringVar(&confPath, "c", "", "config file path")
 	fs.StringVar(&root, "w", "", "web root directory")
 	fs.StringVar(&guest, "g", "", "guest permissions, 0 to disable")
@@ -234,6 +246,7 @@ func loadConfig() (*Config, error) {
 	fs.BoolVar(&showHelp, "help", false, "show this help and exit")
 	fs.Var(&listens, "l", "listen address, repeatable")
 	fs.Var(&users, "u", "perms:user:pass, repeatable")
+	fs.Var(&hosts, "host", "extra trusted hostname for browser writes, repeatable")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return nil, err
 	}
@@ -294,6 +307,13 @@ func loadConfig() (*Config, error) {
 		parts := strings.SplitN(u, ":", 3)
 		if len(parts) == 3 {
 			cfg.Users = append(cfg.Users, User{Name: parts[1], Pass: parts[2], Perms: parsePerm(parts[0])})
+		}
+	}
+	for _, h := range hosts {
+		for _, name := range strings.Split(h, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				cfg.Hosts = append(cfg.Hosts, name)
+			}
 		}
 	}
 	if cfg.Path == "" {
