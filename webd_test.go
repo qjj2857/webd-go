@@ -568,6 +568,15 @@ func TestImageTypes(t *testing.T) {
 		"a.gif": "image/gif", "a.webp": "image/webp", "a.avif": "image/avif",
 		"a.bmp": "image/bmp", "a.ico": "image/x-icon",
 	}
+	if got := contentTypeOf("index.html"); got != "text/html; charset=utf-8" {
+		t.Fatalf("html content type: %q", got)
+	}
+	if got := contentTypeOf("a.css"); got != "text/css; charset=utf-8" {
+		t.Fatalf("css content type: %q", got)
+	}
+	if got := contentTypeOf("a.js"); got != "text/javascript; charset=utf-8" {
+		t.Fatalf("js content type: %q", got)
+	}
 	for name, ct := range want {
 		if got := contentTypeOf(name); got != ct {
 			t.Fatalf("%s: got %q want %q", name, got, ct)
@@ -784,6 +793,75 @@ func TestAccessURLs(t *testing.T) {
 	}
 	if !has9400 {
 		t.Fatalf("per-spec port missing: %v", got)
+	}
+}
+
+func TestStaticSiteHosting(t *testing.T) {
+	root := t.TempDir()
+	site := filepath.Join(root, "site")
+	os.MkdirAll(filepath.Join(site, "sub"), 0755)
+	os.WriteFile(filepath.Join(site, "index.html"), []byte(`<html><body><a href="sub/page.html">go</a><link rel="stylesheet" href="style.css"></body></html>`), 0644)
+	os.WriteFile(filepath.Join(site, "sub", "page.html"), []byte("<h1>page</h1>"), 0644)
+	os.WriteFile(filepath.Join(site, "style.css"), []byte("body{}"), 0644)
+	os.WriteFile(filepath.Join(site, "app.js"), []byte("console.log(1)"), 0644)
+	os.WriteFile(filepath.Join(site, "data.json"), []byte(`{"a":1}`), 0644)
+	os.WriteFile(filepath.Join(site, "logo.svg"), []byte("<svg/>"), 0644)
+	os.MkdirAll(filepath.Join(root, "empty"), 0755)
+	srv := newServer(&Config{Root: root, Guest: PermR | PermL})
+	do := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	// HTML files are no longer editable text entries
+	w := do("GET", "/api/list?path=/site/")
+	if w.Code != 200 {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	var res struct {
+		Entries []listEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	for _, en := range res.Entries {
+		if en.Name == "index.html" && en.Editable {
+			t.Fatal("index.html should not be editable")
+		}
+	}
+	// HTML served as a real page
+	for _, tc := range []struct{ path, ct, body string }{
+		{"/site/index.html", "text/html", "<html>"},
+		{"/site/", "text/html", "<html>"},
+		{"/site/sub/page.html", "text/html", "<h1>page</h1>"},
+	} {
+		w := do("GET", tc.path)
+		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), tc.ct) || !strings.Contains(w.Body.String(), tc.body) {
+			t.Fatalf("GET %s: %d %q %q", tc.path, w.Code, w.Header().Get("Content-Type"), w.Body.String())
+		}
+	}
+	// directory without trailing slash redirects so relative links work
+	w = do("GET", "/site")
+	if w.Code != 301 || w.Header().Get("Location") != "/site/" {
+		t.Fatalf("dir redirect: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	// static assets get usable MIME types
+	for path, ct := range map[string]string{
+		"/site/style.css": "text/css", "/site/app.js": "text/javascript",
+		"/site/data.json": "application/json", "/site/logo.svg": "image/svg+xml",
+	} {
+		w := do("GET", path)
+		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), ct) {
+			t.Fatalf("GET %s: %d %q", path, w.Code, w.Header().Get("Content-Type"))
+		}
+	}
+	// directory without index is still 404; html is not editable via ?text
+	if w := do("GET", "/empty/"); w.Code != 404 {
+		t.Fatalf("empty dir: %d", w.Code)
+	}
+	if w := do("GET", "/site/index.html?text"); w.Code != 415 {
+		t.Fatalf("html text preview: %d", w.Code)
 	}
 }
 

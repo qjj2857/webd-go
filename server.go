@@ -36,7 +36,7 @@ var textExts = map[string]bool{
 	"ini": true, "conf": true, "cfg": true, "yaml": true, "yml": true,
 	"xml": true, "csv": true, "tsv": true, "properties": true, "toml": true,
 	"go": true, "py": true, "js": true, "mjs": true, "ts": true, "tsx": true,
-	"jsx": true, "css": true, "html": true, "htm": true, "sh": true, "bat": true,
+	"jsx": true, "css": true, "sh": true, "bat": true,
 	"cmd": true, "c": true, "h": true, "cpp": true, "hpp": true, "cc": true,
 	"java": true, "php": true, "rs": true, "sql": true, "lua": true, "pl": true,
 	"rb": true, "vue": true, "nfo": true, "srt": true, "ass": true, "iss": true,
@@ -70,6 +70,28 @@ func contentTypeOf(name string) string {
 		return "image/x-icon"
 	case "pdf":
 		return "application/pdf"
+	case "html", "htm":
+		return "text/html; charset=utf-8"
+	case "css":
+		return "text/css; charset=utf-8"
+	case "js", "mjs":
+		return "text/javascript; charset=utf-8"
+	case "json":
+		return "application/json; charset=utf-8"
+	case "xml":
+		return "application/xml; charset=utf-8"
+	case "svg":
+		return "image/svg+xml"
+	case "woff":
+		return "font/woff"
+	case "woff2":
+		return "font/woff2"
+	case "ttf":
+		return "font/ttf"
+	case "otf":
+		return "font/otf"
+	case "wasm":
+		return "application/wasm"
 	}
 	if isTextExt(name) {
 		return "text/plain; charset=utf-8"
@@ -674,6 +696,34 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Has("text") {
 		s.handleText(w, r, rel, full)
 		return
+	}
+	if st, err := os.Stat(full); err == nil && st.IsDir() {
+		// Static site hosting: redirect to the trailing-slash URL so relative
+		// links resolve inside the directory, then serve index.html/index.htm.
+		if !strings.HasSuffix(r.URL.Path, "/") {
+			loc := r.URL.Path + "/"
+			if r.URL.RawQuery != "" {
+				loc += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, loc, http.StatusMovedPermanently)
+			return
+		}
+		served := false
+		for _, idx := range []string{"index.html", "index.htm"} {
+			irel, ifull, icode := s.resolve(strings.TrimSuffix(r.URL.Path, "/")+"/"+idx, perm)
+			if icode != 0 || irel == "" {
+				continue
+			}
+			if ist, ierr := os.Stat(ifull); ierr == nil && !ist.IsDir() {
+				rel, full = irel, ifull
+				served = true
+				break
+			}
+		}
+		if !served {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	f, err := os.Open(full)
 	if err != nil {

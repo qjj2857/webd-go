@@ -636,14 +636,23 @@ function renderList() {
     } else {
       link = el('a','nm'); link.textContent = en.name; link.title = en.name;
       link.href = currentRawUrl(en.name);
-      if (hasPerm('D')) link.setAttribute('download', '');
-      if (en.editable) {
-        link.onclick = (e) => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return; e.preventDefault(); e.stopPropagation(); openEditor(en); };
-        const tag = el('span','tag','可编辑'); link.appendChild(tag);
-      } else if (hasPerm('r') && IMG_EXTS.has(extOf(en.name))) {
-        link.title = '点击预览图片';
-        link.onclick = (e) => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return; e.preventDefault(); e.stopPropagation(); openImage(en); };
-        link.appendChild(el('span','tag','图片'));
+      const ext = extOf(en.name);
+      if ((ext === 'html' || ext === 'htm') && hasPerm('r')) {
+        // HTML is served as a real web page: open it in a new tab and let its
+        // relative links keep browsing like a static site.
+        link.target = '_blank'; link.rel = 'noopener';
+        link.title = '在新标签页打开网页';
+        link.appendChild(el('span','tag','网页'));
+      } else {
+        if (hasPerm('D')) link.setAttribute('download', '');
+        if (en.editable) {
+          link.onclick = (e) => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return; e.preventDefault(); e.stopPropagation(); openEditor(en); };
+          const tag = el('span','tag','可编辑'); link.appendChild(tag);
+        } else if (hasPerm('r') && IMG_EXTS.has(ext)) {
+          link.title = '点击预览图片';
+          link.onclick = (e) => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return; e.preventDefault(); e.stopPropagation(); openImage(en); };
+          link.appendChild(el('span','tag','图片'));
+        }
       }
     }
     wrap.appendChild(link); fname.appendChild(wrap); row.appendChild(fname);

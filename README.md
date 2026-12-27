@@ -202,7 +202,7 @@ curl -u admin:pass -O http://192.168.1.2:9212/目标目录/文件.txt
 ## 文本预览与编辑
 
 - 点击可编辑文本文件打开弹窗，直接编辑后点击“保存”或按 `Ctrl+S`。
-- 支持扩展名：`txt md markdown json log ini conf cfg yaml yml xml csv tsv properties toml go py js mjs ts tsx jsx css html htm sh bat cmd c h cpp hpp cc java php rs sql lua pl rb vue nfo srt ass iss`。
+- 支持扩展名：`txt md markdown json log ini conf cfg yaml yml xml csv tsv properties toml go py js mjs ts tsx jsx css sh bat cmd c h cpp hpp cc java php rs sql lua pl rb vue nfo srt ass iss`（`html`/`htm` 不再作为文本编辑，见“静态网站托管”）。
 - 单个文件上限 1MB；超过上限或非文本文件点击按下载处理。
 - 无 `u` 权限时只能只读预览；JSON 文件提供“格式化”按钮。
 - 编辑器标题栏有“下载”按钮，可直接下载当前原文件。
@@ -211,6 +211,15 @@ curl -u admin:pass -O http://192.168.1.2:9212/目标目录/文件.txt
   - “保存为”下拉：保存时把文本转换为所选编码写入文件（如另存为 GBK、UTF-16 LE），保存后显示编码同步更新；若目标编码无法表示部分字符（如 GBK 保存 emoji），会提示保存失败并建议改用 UTF-8，不会静默写成 `?`。
 - 支持编码：`UTF-8`、`UTF-8 with BOM`、`GBK`、`GB18030`、`Big5`、`UTF-16 LE`、`UTF-16 BE`；打开时自动探测 BOM / UTF-8 / GBK / GB18030。
 - 接口：`GET 文件?text[&enc=gbk]` 返回 UTF-8 内容并在响应头 `X-Encoding` 标明原编码；保存为 `PUT 文件?enc=gbk`，请求体为 UTF-8 文本，服务端转码后写入。
+
+## 静态网站托管
+
+- `html` / `htm` 文件不再以文本方式打开或编辑，服务端直接以 `text/html; charset=utf-8` 返回；在网盘列表里点击文件名（带“网页”标记）会在新标签页打开，页面里的相对链接、`<script>`、`<link>`、图片等可以继续跳转和加载，效果等同本地打开网页。
+- `css`、`js`、`mjs`、`json`、`xml`、`svg`、`woff`、`woff2`、`ttf`、`otf`、`wasm` 返回对应的正确 `Content-Type`（例如 `text/css`、`text/javascript`、`image/svg+xml`），满足浏览器 `nosniff` 要求，可直接托管前端站点或单页应用。
+- 访问目录路径时：没有结尾 `/` 会 301 重定向到带 `/` 的地址（保证相对路径正确），并自动返回该目录下的 `index.html`（没有则 `index.htm`）；都没有则返回 404。
+- 请把网站放在子目录里（如 `http://IP:端口/site/`）。根路径 `/` 和 `/index.html` 固定是网盘管理界面，根目录下的 `index.html` 不会作为网站首页返回。
+- 权限仍按原规则：访客需 `Webd.Guest` 含 `r`（或带用户名密码/Basic Auth）才能访问站点文件；无 `l` 权限也可以直接访问已知路径的网页和资源。
+- 安全提示：上传的 HTML/JS 与网盘界面同源运行，能读取同源接口；只给可信用户开放 `u` 权限，公共网站建议放在独立账号或独立实例中。
 
 ## 图片预览
 
