@@ -485,8 +485,11 @@ func validWinName(name string) bool {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 {
+			return false
+		}
 		switch name[i] {
-		case '<', '>', '"', '|', '?', '*':
+		case '<', '>', '"', '|', '?', '*', ':':
 			return false
 		}
 	}
@@ -574,7 +577,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(name, ".") && !perm.Has(PermS) {
 			continue
 		}
-		info, err := os.Stat(filepath.Join(full, name))
+		entryPath := filepath.Join(full, name)
+		// links pointing at private paths must stay invisible (metadata included)
+		if rr, ok := realRel(s.rootReal, entryPath); !ok || isTrash(rr) || (hiddenPath(rr) && !perm.Has(PermS)) {
+			continue
+		}
+		info, err := os.Stat(entryPath)
 		if err != nil {
 			continue
 		}
@@ -1039,6 +1047,10 @@ func randomToken() (string, error) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpErr(w, 405, "method not allowed")
+		return
+	}
 	_ = r.ParseForm()
 	ip := clientIP(r)
 	user, pass := r.PostFormValue("user"), r.PostFormValue("pass")
@@ -1074,6 +1086,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpErr(w, 405, "method not allowed")
+		return
+	}
 	if c, err := r.Cookie("u"); err == nil {
 		s.mu.Lock()
 		delete(s.sessions, c.Value)
@@ -1128,38 +1144,39 @@ func localIP() string {
 }
 
 func accessURLs(cfg *Config) []string {
-	port := cfg.listenPort()
-	local := "http://127.0.0.1:" + port + "/"
-	var hosts []string
-	loopbackOnly := true
-	for _, spec := range cfg.Listen {
-		host, _, err := net.SplitHostPort(normalizeListen(spec))
-		if err != nil {
-			host = ""
-		}
-		if host == "" || host == "0.0.0.0" || host == "::" {
-			loopbackOnly = false
-			hosts = append(hosts, localIP())
-		} else if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			// loopback-only listener: not reachable from other devices
-		} else {
-			loopbackOnly = false
-			hosts = append(hosts, host)
-		}
-	}
-	if loopbackOnly {
-		return []string{local}
-	}
-	seen := map[string]bool{local: true}
-	out := make([]string, 0, len(hosts)+1)
-	for _, h := range hosts {
-		u := "http://" + net.JoinHostPort(h, port) + "/"
+	seen := map[string]bool{}
+	var out []string
+	add := func(host, port string) {
+		u := "http://" + net.JoinHostPort(host, port) + "/"
 		if !seen[u] {
 			seen[u] = true
 			out = append(out, u)
 		}
 	}
-	return append(out, local)
+	for _, spec := range cfg.Listen {
+		host, port, err := net.SplitHostPort(normalizeListen(spec))
+		if err != nil {
+			host, port = "", cfg.listenPort()
+		}
+		if port == "" {
+			port = cfg.listenPort()
+		}
+		switch {
+		case host == "" || host == "0.0.0.0" || host == "::":
+			// wildcard listeners are reachable via LAN and loopback
+			add(localIP(), port)
+			add("127.0.0.1", port)
+		case strings.EqualFold(host, "localhost") || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()):
+			add("127.0.0.1", port)
+		default:
+			// fixed interface address: loopback is not reachable, only this host
+			add(host, port)
+		}
+	}
+	if len(out) == 0 {
+		add("127.0.0.1", cfg.listenPort())
+	}
+	return out
 }
 
 // lanIPFor returns the address to show in QR codes / /api/lanip, honoring the
@@ -1170,6 +1187,9 @@ func lanIPFor(cfg *Config) string {
 		host, _, err := net.SplitHostPort(normalizeListen(spec))
 		if err != nil || host == "" || host == "0.0.0.0" || host == "::" {
 			wildcard = true
+			continue
+		}
+		if strings.EqualFold(host, "localhost") {
 			continue
 		}
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {

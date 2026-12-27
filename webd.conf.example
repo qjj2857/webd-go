@@ -9,7 +9,7 @@ Webd.Listen 9212
 # Webd.Listen [::]:9212,Dual
 
 # 用户权限、用户名、密码
-# 权限: r=读取 l=列目录 u=上传/编辑保存 m=删除/重命名/移动 S=显示隐藏文件 D=下载属性
+# 权限: r=读取 l=列目录 u=上传/编辑保存 m=删除/重命名/移动 S=显示隐藏文件 D=仅前端下载链接加 download 属性（兼容保留，服务端不限制）
 Webd.User rlumSD admin yourpassword
 # Webd.User rl guestuser guestpass
 

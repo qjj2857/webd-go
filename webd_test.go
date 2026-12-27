@@ -44,6 +44,16 @@ func TestParsers(t *testing.T) {
 	if normalizeListen("9212") != ":9212" || normalizeListen("[::]:9212,Dual") != "[::]:9212" {
 		t.Fatal("normalizeListen")
 	}
+	for _, bad := range []string{"a\x01b", "a\tb", "a:b", "a<b", "CON", "name.", "name "} {
+		if validWinName(bad) {
+			t.Fatalf("validWinName(%q) should be false", bad)
+		}
+	}
+	for _, good := range []string{"a.txt", "中文名", "a b.txt", ""} {
+		if !validWinName(good) {
+			t.Fatalf("validWinName(%q) should be true", good)
+		}
+	}
 }
 
 func TestHTTPFlow(t *testing.T) {
@@ -603,6 +613,13 @@ func TestHiddenOpsAndLinks(t *testing.T) {
 				t.Fatalf("private entry in zip: %s", f.Name)
 			}
 		}
+		// directory listing must not expose links to hidden paths to non-S users
+		if w := do("GET", "/api/list?path=/sub/", "mod", ""); w.Code != 200 || strings.Contains(w.Body.String(), `"db"`) {
+			t.Fatalf("list leaked hidden link to non-S user: %d %s", w.Code, w.Body)
+		}
+		if w := do("GET", "/api/list?path=/sub/", "admin", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"db"`) {
+			t.Fatalf("list should show hidden link to S user: %d %s", w.Code, w.Body)
+		}
 	} else {
 		t.Logf("zip link check skipped (no symlink/junction support): %v", err)
 	}
@@ -661,6 +678,22 @@ func TestBasicAuthNoBanAndGuestWget(t *testing.T) {
 	if srv2.recordFail("192.0.2.1") {
 		t.Fatal("stale failures should not ban")
 	}
+	// GET /api/login and /api/logout must be rejected without counting failures
+	// (a third-party page can trigger GETs via <img>, bypassing Origin checks)
+	for i := 0; i < 3; i++ {
+		if w := do("GET", "/api/login?x="+string(rune('1'+i)), "", "", nil); w.Code != 405 {
+			t.Fatalf("GET /api/login #%d: %d %s", i+1, w.Code, w.Body)
+		}
+	}
+	if w := do("GET", "/api/logout", "", "", nil); w.Code != 405 {
+		t.Fatalf("GET /api/logout: %d %s", w.Code, w.Body)
+	}
+	if srv.isBanned("192.0.2.1") {
+		t.Fatal("GET /api/login banned the IP")
+	}
+	if b, _ := os.ReadFile(confPath); strings.Contains(string(b), "Webd.Ban") {
+		t.Fatalf("ban written after GET /api/login:\n%s", b)
+	}
 	// 3 web-login failures within the window still ban
 	login := func(pass string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/login", strings.NewReader("user=admin&pass="+pass))
@@ -688,16 +721,40 @@ func TestAccessURLs(t *testing.T) {
 		t.Fatalf("loopback lanIPFor: %s", got)
 	}
 	c = &Config{Listen: []string{"192.168.50.7:9212"}}
-	if got := accessURLs(c); len(got) == 0 || got[0] != "http://192.168.50.7:9212/" {
+	if got := accessURLs(c); len(got) != 1 || got[0] != "http://192.168.50.7:9212/" {
 		t.Fatalf("fixed ip urls: %v", got)
 	}
 	if got := lanIPFor(c); got != "192.168.50.7" {
 		t.Fatalf("fixed ip lanIPFor: %s", got)
 	}
-	c = &Config{Listen: []string{"9212"}}
+	c = &Config{Listen: []string{"localhost:9212"}}
+	if got := accessURLs(c); len(got) != 1 || got[0] != "http://127.0.0.1:9212/" {
+		t.Fatalf("localhost urls: %v", got)
+	}
+	if got := lanIPFor(c); got != "127.0.0.1" {
+		t.Fatalf("localhost lanIPFor: %s", got)
+	}
+	c = &Config{Listen: []string{"127.0.0.1:9212", "192.168.50.7:9300"}}
 	got := accessURLs(c)
+	want := map[string]bool{"http://127.0.0.1:9212/": true, "http://192.168.50.7:9300/": true}
+	if len(got) != 2 || !want[got[0]] || !want[got[1]] {
+		t.Fatalf("multi listen urls: %v", got)
+	}
+	c = &Config{Listen: []string{"9212"}}
+	got = accessURLs(c)
 	if len(got) < 1 || got[len(got)-1] != "http://127.0.0.1:9212/" {
 		t.Fatalf("wildcard urls: %v", got)
+	}
+	c = &Config{Listen: []string{"9212", "127.0.0.1:9400"}}
+	got = accessURLs(c)
+	has9400 := false
+	for _, u := range got {
+		if u == "http://127.0.0.1:9400/" {
+			has9400 = true
+		}
+	}
+	if !has9400 {
+		t.Fatalf("per-spec port missing: %v", got)
 	}
 }
 
