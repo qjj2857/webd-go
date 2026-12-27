@@ -578,9 +578,13 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		entryPath := filepath.Join(full, name)
-		// links pointing at private paths must stay invisible (metadata included)
-		if rr, ok := realRel(s.rootReal, entryPath); !ok || isTrash(rr) || (hiddenPath(rr) && !perm.Has(PermS)) {
-			continue
+		// Links pointing at private paths must stay invisible (metadata
+		// included). Plain entries inherit the already-validated real path of
+		// their directory, so only reparse points need an EvalSymlinks.
+		if de.Type()&os.ModeSymlink != 0 {
+			if rr, ok := realRel(s.rootReal, entryPath); !ok || isTrash(rr) || (hiddenPath(rr) && !perm.Has(PermS)) {
+				continue
+			}
 		}
 		info, err := os.Stat(entryPath)
 		if err != nil {
