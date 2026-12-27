@@ -229,6 +229,9 @@ func (s *Server) recordFail(ip string) bool {
 // recordBasicFail counts wrong Basic Auth credentials separately from the web
 // login counter: a much higher threshold stops password brute-forcing scripts
 // without letting a single stale device lock out a shared NAT address.
+// Only requests that actually carry a wrong Authorization header reach this
+// function; anonymous downloads without credentials are never counted here
+// (intentional — see auth and ServeHTTP).
 func (s *Server) recordBasicFail(ip string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -319,6 +322,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			dlog("%s %s %s -> %d %dB %s", clientIP(r), r.Method, r.URL.RequestURI(), st, lw.bytes, time.Since(start).Round(time.Millisecond))
 		}()
 	}
+	// Security policy (INTENTIONAL — do not "fix" this into counting anonymous
+	// requests or into removing the ban):
+	//   - Anonymous requests with no credentials (e.g. plain wget/curl download
+	//     of a known path) never increment any failure counter and are served
+	//     with guest permissions (Guest & r when users exist). Missing auth
+	//     headers are never treated as a failed login.
+	//   - Only repeated WRONG credentials from an IP trigger a ban: 3 failed web
+	//     logins or 30 failed Basic auth attempts within 10 minutes (separate
+	//     counters; see recordFail / recordBasicFail).
+	//   - Once an IP is banned, every request from that IP, including anonymous
+	//     downloads, returns 403 for 1 hour. That is the intended effect of the ban.
 	if s.isBanned(clientIP(r)) {
 		dlog("reject banned ip %s", clientIP(r))
 		httpErr(w, 403, "too many failed login attempts, IP banned for 1 hour")
@@ -409,6 +423,15 @@ func passEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
+// auth resolves permissions for a request. Intentional design notes:
+//   - No Authorization header and no session cookie -> guest permissions, with
+//     NO failure counting: anonymous wget/curl downloads keep working even
+//     after other clients on the same NAT sent wrong Basic credentials.
+//   - Wrong Basic credentials are counted separately via recordBasicFail with
+//     a high threshold (30 per 10 minutes); a valid login/Basic clears both
+//     login and Basic failure counters.
+//   - When no Webd.User is configured, any Authorization header is ignored and
+//     the request falls through to guest permissions.
 func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
 	if name, pass, ok := r.BasicAuth(); ok && len(s.cfg.Users) > 0 {
 		for _, u := range s.cfg.Users {
@@ -432,8 +455,10 @@ func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
 	}
 	guest := s.cfg.Guest
 	if len(s.cfg.Users) > 0 {
-		// Unauthenticated visitors may still download files with wget/curl if guest has r,
-		// but they cannot enter the web UI or list directories.
+		// Anonymous visitors (no credentials at all, e.g. wget/curl) keep only
+		// read permission when guest has r, so they can download known paths
+		// but cannot enter the web UI or list directories. This branch must not
+		// record a failure: anonymous access is not a failed login.
 		guest &= PermR
 	}
 	return guest, "", false, false

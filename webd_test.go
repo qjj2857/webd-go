@@ -754,7 +754,9 @@ func TestBasicAuthNoBanAndGuestWget(t *testing.T) {
 	if w := do("GET", "/api/list?path=/", "", "", nil); w.Code != 403 {
 		t.Fatalf("anonymous list: %d", w.Code)
 	}
-	// wrong Basic credentials must never count toward the login ban
+	// Wrong Basic credentials use the separate high-threshold counter, so a few
+	// failures must neither ban the IP nor write Webd.Ban; anonymous downloads
+	// (no credentials at all) stay unaffected by design (see auth / ServeHTTP).
 	for i := 0; i < 5; i++ {
 		if w := do("GET", "/file.txt", "admin", "wrong", nil); w.Code == 200 {
 			t.Fatalf("wrong basic #%d succeeded", i+1)
