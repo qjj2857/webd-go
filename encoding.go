@@ -46,10 +46,14 @@ func decodeText(data []byte, enc string) (string, string, bool) {
 		case utf8.Valid(data):
 			enc = "utf-8"
 		default:
-			if _, err := simplifiedchinese.GBK.NewDecoder().Bytes(data); err == nil {
-				enc = "gbk"
-			} else {
-				enc = "gb18030"
+			// x/text decoders replace undecodable bytes with U+FFFD instead of
+			// returning an error, so the GBK probe always succeeds. Fall back to
+			// GB18030 (which handles 4-byte sequences) when GBK leaves U+FFFD.
+			enc = "gbk"
+			if out, err := simplifiedchinese.GBK.NewDecoder().Bytes(data); err != nil || bytes.ContainsRune(out, utf8.RuneError) {
+				if out2, err2 := simplifiedchinese.GB18030.NewDecoder().Bytes(data); err2 == nil && !bytes.ContainsRune(out2, utf8.RuneError) {
+					enc = "gb18030"
+				}
 			}
 		}
 	}

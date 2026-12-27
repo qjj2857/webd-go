@@ -779,7 +779,11 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full st
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Encoding", enc)
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write([]byte(text))
+	var out io.Writer = w
+	if s.cfg.MaxSpeed > 0 || s.cfg.MaxConnSpeed > 0 {
+		out = newLimitWriter(w, newPace(s.cfg.MaxConnSpeed), s.global)
+	}
+	_, _ = out.Write([]byte(text))
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -977,68 +981,130 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	id := s.stats.begin(clientIP(r), user, name, 0)
 	defer s.stats.end(id)
-	w = &dlWriter{ResponseWriter: w, t: s.stats, id: id}
+	var rw http.ResponseWriter = w
+	if s.cfg.MaxSpeed > 0 || s.cfg.MaxConnSpeed > 0 {
+		lw := newLimitWriter(w, newPace(s.cfg.MaxConnSpeed), s.global)
+		rw = &limitResponseWriter{ResponseWriter: w, w: lw}
+	}
+	w = &dlWriter{ResponseWriter: rw, t: s.stats, id: id}
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 
+	walker := &zipWalker{s: s, zw: zw, perm: perm, ancestor: map[string]bool{}}
 	for _, it := range items {
 		base := path.Base(it.rel)
-		_ = filepath.WalkDir(it.full, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil
+		info, err := os.Stat(it.full)
+		if err != nil {
+			continue
+		}
+		if !info.IsDir() {
+			if err := walker.addFile(it.full, base); err != nil {
+				break
 			}
-			rp, err := filepath.Rel(it.full, p)
-			if err != nil {
-				return nil
-			}
-			rp = filepath.ToSlash(rp)
-			if rp == "." {
-				rp = ""
-			}
-			rel := it.rel
-			if rp != "" {
-				rel = path.Join(it.rel, rp)
-			}
-			rr, inRoot := realRel(s.rootReal, p)
-			if !inRoot || isTrash(rel) || isTrash(rr) || ((hiddenPath(rel) || hiddenPath(rr)) && !perm.Has(PermS)) {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			entry := base
-			if rp != "" {
-				entry = base + "/" + rp
-			}
-			info, err := d.Info()
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				h := &zip.FileHeader{Name: entry + "/", Method: zip.Store}
-				h.Modified = info.ModTime()
-				_, err = zw.CreateHeader(h)
-				return err
-			}
-			h, err := zip.FileInfoHeader(info)
-			if err != nil {
-				return nil
-			}
-			h.Name = entry
-			h.Method = zip.Store
-			fw, err := zw.CreateHeader(h)
-			if err != nil {
-				return err
-			}
-			f, err := os.Open(p)
-			if err != nil {
-				return nil
-			}
-			_, err = io.Copy(fw, f)
-			f.Close()
-			return err
-		})
+			continue
+		}
+		h := &zip.FileHeader{Name: base + "/", Method: zip.Store}
+		h.Modified = info.ModTime()
+		if _, err := zw.CreateHeader(h); err != nil {
+			break
+		}
+		key := filepath.Clean(it.full)
+		walker.ancestor[key] = true
+		err = walker.walk(it.full, base, it.rel)
+		delete(walker.ancestor, key)
+		if err != nil {
+			break
+		}
 	}
+}
+
+// zipWalker writes directory trees into a zip archive. Unlike filepath.WalkDir
+// it follows symlinks/junctions that stay inside the shared root (nested links
+// used to be opened as files, aborting the walk and silently truncating the
+// archive), skips private targets and guards against link cycles.
+type zipWalker struct {
+	s        *Server
+	zw       *zip.Writer
+	perm     Perm
+	ancestor map[string]bool // real directory paths on the current recursion path
+}
+
+func (z *zipWalker) walk(dir, entryPrefix, relPrefix string) error {
+	des, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	for _, de := range des {
+		name := de.Name()
+		full := filepath.Join(dir, name)
+		rel := path.Join(relPrefix, name)
+		entry := entryPrefix + "/" + name
+		rr := rel
+		if de.Type()&os.ModeSymlink != 0 {
+			rp, err := filepath.EvalSymlinks(full)
+			if err != nil {
+				continue
+			}
+			r, ok := realRel(z.s.rootReal, rp)
+			if !ok {
+				continue
+			}
+			full, rr = rp, r
+		}
+		if isTrash(rel) || isTrash(rr) || ((hiddenPath(rel) || hiddenPath(rr)) && !z.perm.Has(PermS)) {
+			continue
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			key := filepath.Clean(full)
+			if z.ancestor[key] {
+				continue // link cycle: skip instead of recursing forever
+			}
+			h := &zip.FileHeader{Name: entry + "/", Method: zip.Store}
+			h.Modified = info.ModTime()
+			if _, err := z.zw.CreateHeader(h); err != nil {
+				return err
+			}
+			z.ancestor[key] = true
+			err := z.walk(full, entry, rel)
+			delete(z.ancestor, key)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if err := z.addFile(full, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (z *zipWalker) addFile(full, entry string) error {
+	info, err := os.Stat(full)
+	if err != nil {
+		return nil
+	}
+	h, err := zip.FileInfoHeader(info)
+	if err != nil {
+		return nil
+	}
+	h.Name = entry
+	h.Method = zip.Store
+	fw, err := z.zw.CreateHeader(h)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return nil
+	}
+	_, err = io.Copy(fw, f)
+	f.Close()
+	return err
 }
 
 func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {

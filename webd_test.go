@@ -440,6 +440,65 @@ func TestZipDownload(t *testing.T) {
 			t.Fatalf("zip link dir content: %q", found)
 		}
 	}
+	// nested links inside a zipped folder must be followed (and cycles skipped)
+	os.MkdirAll(filepath.Join(root, "nested", "real"), 0755)
+	os.WriteFile(filepath.Join(root, "nested", "after.txt"), []byte("AFTER"), 0644)
+	os.WriteFile(filepath.Join(root, "nested", "real", "x.txt"), []byte("X"), 0644)
+	if err := makeDirLink(filepath.Join(root, "nested", "lk"), filepath.Join(root, "nested", "real")); err != nil {
+		t.Logf("nested zip link check skipped (no symlink/junction support): %v", err)
+	} else {
+		_ = makeDirLink(filepath.Join(root, "nested", "loop"), filepath.Join(root, "nested"))
+		nw := zipReq(`{"paths":["/nested"]}`, true)
+		if nw.Code != 200 {
+			t.Fatalf("zip nested link: %d %s", nw.Code, nw.Body)
+		}
+		nzr, err := zip.NewReader(bytes.NewReader(nw.Body.Bytes()), int64(nw.Body.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, f := range nzr.File {
+			if strings.HasSuffix(f.Name, "/") {
+				continue
+			}
+			rc, _ := f.Open()
+			b, _ := io.ReadAll(rc)
+			rc.Close()
+			got[f.Name] = string(b)
+		}
+		for _, want := range []string{"nested/after.txt", "nested/real/x.txt", "nested/lk/x.txt"} {
+			if _, ok := got[want]; !ok {
+				t.Fatalf("zip missing %q: %v", want, got)
+			}
+		}
+		if got["nested/after.txt"] != "AFTER" || got["nested/lk/x.txt"] != "X" {
+			t.Fatalf("zip nested link content: %v", got)
+		}
+	}
+}
+
+func TestDecodeTextAutoDetect(t *testing.T) {
+	gbk, _, lossy, ok := encodeText("中文测试", "gbk")
+	if !ok || lossy {
+		t.Fatal("gbk encode")
+	}
+	if s, enc, ok := decodeText(gbk, ""); !ok || enc != "gbk" || s != "中文测试" {
+		t.Fatalf("gbk auto: %q %q %v", s, enc, ok)
+	}
+	gb18030, _, lossy, ok := encodeText("中𠀀文", "gb18030")
+	if !ok || lossy {
+		t.Fatal("gb18030 encode")
+	}
+	if s, enc, ok := decodeText(gb18030, ""); !ok || enc != "gb18030" || s != "中𠀀文" {
+		t.Fatalf("gb18030 auto: %q %q %v", s, enc, ok)
+	}
+	big5, _, lossy, ok := encodeText("中文", "big5")
+	if !ok || lossy {
+		t.Fatal("big5 encode")
+	}
+	if s, enc, ok := decodeText(big5, "big5"); !ok || enc != "big5" || s != "中文" {
+		t.Fatalf("big5 explicit: %q %q %v", s, enc, ok)
+	}
 }
 
 func TestLoginBanPersists(t *testing.T) {
