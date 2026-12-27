@@ -31,6 +31,13 @@ Webd.Guest rl
 # （不包含 example.com 本身；只对自己可控的域名使用通配，像 *.ddns.net
 #  这类公共域名不能通配，否则任何人的子域名都会被当成可信）
 # Webd.Host nas.example.com
+
+# 直接上传到共享根目录默认禁止（PUT/POST 到根目录返回 400），避免 curl 误用
+# http://IP:端口/#/目录/ 这类带 # 的地址时把文件悄悄传到根目录。
+# 上传子目录、网页里编辑保存根目录文本文件不受影响。
+# 确实需要直接上传到根目录（如 curl 必须传到根）时，再手动取消注释开启下面这行：
+# Webd.AllowRootUpload
+
 # Webd.Host a.example.com,b.example.com
 # Webd.Host *.example.com
 

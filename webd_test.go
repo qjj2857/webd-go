@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -324,7 +325,7 @@ func TestEncoding(t *testing.T) {
 		t.Fatalf("invalid utf-8 should fail: %d", w.Code)
 	}
 	// save as GBK
-	w = do("PUT", "/g.txt?enc=gbk", "测试\n")
+	w = do("PUT", "/g.txt?enc=gbk&overwrite", "测试\n")
 	if w.Code != 200 {
 		t.Fatalf("save gbk: %d %s", w.Code, w.Body)
 	}
@@ -1127,7 +1128,7 @@ func TestPaceLimiter(t *testing.T) {
 
 func TestOriginAndUnknownAPI(t *testing.T) {
 	root := t.TempDir()
-	cfg := &Config{Root: root, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
+	cfg := &Config{Root: root, Guest: PermR | PermL, AllowRootUpload: true, Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
 	srv := newServer(cfg)
 	do := func(method, target, origin, host string, auth bool, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
@@ -1161,7 +1162,7 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 	}
 	// same-origin browser request on an IP literal or localhost works
 	for _, hp := range []string{"127.0.0.1:9212", "[::1]:9212", "localhost:9212"} {
-		if w := do("PUT", "/ok.txt", "http://"+hp, hp, true, "ok"); w.Code != 200 {
+		if w := do("PUT", "/ok.txt?overwrite", "http://"+hp, hp, true, "ok"); w.Code != 200 {
 			t.Fatalf("same-origin PUT via %s: %d %s", hp, w.Code, w.Body)
 		}
 	}
@@ -1185,7 +1186,7 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 	}
 
 	// Webd.Host: explicitly trusted external domain (DDNS / reverse proxy)
-	cfg2 := &Config{Root: root, Guest: PermR | PermL, Hosts: []string{"files.example.com"},
+	cfg2 := &Config{Root: root, Guest: PermR | PermL, AllowRootUpload: true, Hosts: []string{"files.example.com"},
 		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
 	srv2 := newServer(cfg2)
 	do2 := func(method, target, origin, host string) *httptest.ResponseRecorder {
@@ -1207,7 +1208,7 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 		// reverse proxy rewrites Host, Origin keeps the public domain
 		{"https://files.example.com", "127.0.0.1:9212"},
 	} {
-		if w := do2("PUT", "/site.txt", tc[0], tc[1]); w.Code != 200 {
+		if w := do2("PUT", "/site.txt?overwrite", tc[0], tc[1]); w.Code != 200 {
 			t.Fatalf("trusted host PUT origin=%s host=%s: %d %s", tc[0], tc[1], w.Code, w.Body)
 		}
 	}
@@ -1222,11 +1223,11 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 		}
 	}
 	// wildcard trusted host: *.example.com matches subdomains only
-	cfgW := &Config{Root: root, Guest: PermR | PermL, Hosts: []string{"*.example.com"},
+	cfgW := &Config{Root: root, Guest: PermR | PermL, AllowRootUpload: true, Hosts: []string{"*.example.com"},
 		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
 	srvW := newServer(cfgW)
 	doW := func(origin, host string) int {
-		req := httptest.NewRequest("PUT", "/w.txt", strings.NewReader("ok"))
+		req := httptest.NewRequest("PUT", "/w.txt?overwrite", strings.NewReader("ok"))
 		req.Host = host
 		req.Header.Set("Origin", origin)
 		req.SetBasicAuth("admin", "pass")
@@ -1259,5 +1260,194 @@ func TestOriginAndUnknownAPI(t *testing.T) {
 	}
 	if len(c3.Hosts) != 3 || c3.Hosts[0] != "a.example.com" || c3.Hosts[1] != "b.example.com:8080" || c3.Hosts[2] != "c.example.com" {
 		t.Fatalf("Webd.Host parse: %#v", c3.Hosts)
+	}
+}
+
+func TestOverwriteGuard(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Root: root, Guest: PermR | PermL, AllowRootUpload: true,
+		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
+	srv := newServer(cfg)
+	do := func(method, target, body string, hdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.SetBasicAuth("admin", "pass")
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	backups := func(rel string) []string {
+		m, err := filepath.Glob(filepath.Join(root, ".Trash", filepath.FromSlash(rel), ".*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if w := do("PUT", "/sub/a.txt", "v1", nil); w.Code != 200 {
+		t.Fatalf("initial upload: %d %s", w.Code, w.Body)
+	}
+	// re-upload without explicit overwrite is refused and leaves the file intact
+	if w := do("PUT", "/sub/a.txt", "v2", nil); w.Code != 409 || !strings.Contains(w.Body.String(), `"code":"exists"`) {
+		t.Fatalf("overwrite without consent: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "sub", "a.txt")); string(b) != "v1" {
+		t.Fatalf("file changed without consent: %q", b)
+	}
+	if w := do("PUT", "/sub/a.txt?overwrite=false", "v2", nil); w.Code != 409 {
+		t.Fatalf("overwrite=false should not consent: %d %s", w.Code, w.Body)
+	}
+	// explicit ?overwrite replaces and backs up the old version in .Trash
+	if w := do("PUT", "/sub/a.txt?overwrite", "v2", nil); w.Code != 200 {
+		t.Fatalf("overwrite upload: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "sub", "a.txt")); string(b) != "v2" {
+		t.Fatalf("overwritten content: %q", b)
+	}
+	bs := backups("sub")
+	if len(bs) != 1 {
+		t.Fatalf("expected 1 trash backup, got %v", bs)
+	}
+	if b, _ := os.ReadFile(bs[0]); string(b) != "v1" {
+		t.Fatalf("backup content: %q", b)
+	}
+	// CLI form ?overwrite=1 works too and adds another backup
+	if w := do("PUT", "/sub/a.txt?overwrite=1", "v3", nil); w.Code != 200 {
+		t.Fatalf("overwrite=1 upload: %d %s", w.Code, w.Body)
+	}
+	if bs = backups("sub"); len(bs) != 2 {
+		t.Fatalf("expected 2 trash backups, got %v", bs)
+	}
+	// editor saves also require overwrite and keep a backup
+	if w := do("PUT", "/sub/a.txt?enc=utf-8", "v4", nil); w.Code != 409 {
+		t.Fatalf("editor overwrite without consent: %d %s", w.Code, w.Body)
+	}
+	if w := do("PUT", "/sub/a.txt?enc=utf-8&overwrite", "v4", nil); w.Code != 200 {
+		t.Fatalf("editor overwrite: %d %s", w.Code, w.Body)
+	}
+	if bs = backups("sub"); len(bs) != 3 {
+		t.Fatalf("expected 3 trash backups after editor save, got %v", bs)
+	}
+	// legacy RaOff resume implies overwrite consent, writes atomically and backs up
+	if err := os.WriteFile(filepath.Join(root, "legacy.txt"), []byte("abcdef"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	off := strconv.FormatInt(2, 36)
+	if w := do("POST", "/legacy.txt", "XY", map[string]string{"RaOff": "bytes=" + off + "/6"}); w.Code != 200 {
+		t.Fatalf("legacy resume: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "legacy.txt")); string(b) != "abXY" {
+		t.Fatalf("resume content: %q", b)
+	}
+	// legacy ?N mtime still works together with &overwrite
+	off4 := strconv.FormatInt(4, 36)
+	mtime := strconv.FormatInt(1700000000, 36)
+	if w := do("POST", "/legacy.txt?N"+mtime+"&overwrite", "Z", map[string]string{"RaOff": "bytes=" + off4 + "/6"}); w.Code != 200 {
+		t.Fatalf("legacy resume with overwrite: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "legacy.txt")); string(b) != "abXYZ" {
+		t.Fatalf("resume2 content: %q", b)
+	}
+	if fi, err := os.Stat(filepath.Join(root, "legacy.txt")); err != nil || fi.ModTime().Unix() != 1700000000 {
+		t.Fatalf("legacy mtime not applied: %v %v", fi, err)
+	}
+	if bs = backups(""); len(bs) != 2 {
+		t.Fatalf("expected 2 root-level backup files, got %v", bs)
+	}
+	// a failed overwrite attempt must not leave temp files behind
+	if w := do("PUT", "/sub/a.txt", "nope", nil); w.Code != 409 {
+		t.Fatalf("reject overwrite: %d", w.Code)
+	}
+	tmp, _ := filepath.Glob(filepath.Join(root, "sub", ".webd-upload-*"))
+	if len(tmp) != 0 {
+		t.Fatalf("leftover temp files: %v", tmp)
+	}
+}
+
+func TestNoRootUpload(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Root: root, Guest: PermR | PermL,
+		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
+	srv := newServer(cfg)
+	do := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.SetBasicAuth("admin", "pass")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	// plain upload to root is rejected, nothing written
+	if w := do("PUT", "/a.txt", "data"); w.Code != 400 || !strings.Contains(w.Body.String(), "root directory is disabled") {
+		t.Fatalf("root PUT: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a.txt")); err == nil {
+		t.Fatal("root upload should not create a file")
+	}
+	// legacy POST upload to root is rejected too
+	if w := do("POST", "/b.txt", "data"); w.Code != 400 {
+		t.Fatalf("root POST: %d %s", w.Code, w.Body)
+	}
+	// upload to a subdirectory works
+	if w := do("PUT", "/sub/a.txt", "data"); w.Code != 200 {
+		t.Fatalf("sub PUT: %d %s", w.Code, w.Body)
+	}
+	// editor save (PUT ?enc=) of a root-level text file is still allowed
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if w := do("PUT", "/note.txt?enc=utf-8&overwrite", "new"); w.Code != 200 {
+		t.Fatalf("root editor save: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "note.txt")); string(b) != "new" {
+		t.Fatalf("editor save content: %q", b)
+	}
+	// root uploads are blocked by default; they only work when explicitly allowed
+	cfgOn := &Config{Root: root, Guest: PermR | PermL, AllowRootUpload: true,
+		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU}}}
+	srvOn := newServer(cfgOn)
+	req := httptest.NewRequest("PUT", "/ok.txt", strings.NewReader("x"))
+	req.SetBasicAuth("admin", "pass")
+	w := httptest.NewRecorder()
+	srvOn.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("root PUT with AllowRootUpload should work: %d %s", w.Code, w.Body)
+	}
+	conf := filepath.Join(root, "nr.conf")
+	if err := os.WriteFile(conf, []byte("Webd.AllowRootUpload\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c4 := &Config{Bans: map[string]int64{}}
+	if err := loadConfigFile(c4, conf); err != nil {
+		t.Fatal(err)
+	}
+	if !c4.AllowRootUpload {
+		t.Fatal("Webd.AllowRootUpload config not parsed")
+	}
+	if err := os.WriteFile(conf, []byte("Webd.AllowRootUpload false\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c4.AllowRootUpload = false
+	if err := loadConfigFile(c4, conf); err != nil {
+		t.Fatal(err)
+	}
+	if c4.AllowRootUpload {
+		t.Fatal("Webd.AllowRootUpload false should keep root uploads blocked")
+	}
+	// deprecated Webd.NoRootUpload false still unlocks root uploads
+	if err := os.WriteFile(conf, []byte("Webd.NoRootUpload false\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadConfigFile(c4, conf); err != nil {
+		t.Fatal(err)
+	}
+	if !c4.AllowRootUpload {
+		t.Fatal("legacy Webd.NoRootUpload false should allow root uploads")
 	}
 }

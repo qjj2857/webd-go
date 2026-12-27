@@ -179,6 +179,7 @@ a.nm{display:block}
 .bar{height:5px; border-radius:4px; background:var(--line); overflow:hidden}
 .bar>i{display:block; height:100%; width:0; border-radius:4px; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .15s}
 .up-item.err .bar>i{background:var(--danger)}
+.up-item.skip .bar>i{background:var(--muted)}
 
 /* toasts */
 .toasts{position:fixed; top:70px; left:50%; transform:translateX(-50%); z-index:200; display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none}
@@ -449,6 +450,29 @@ function confirmDialog({title, message, okText='确定', danger=false}) {
     const finish = v => { if (done) return; done = true; ref.close(); resolve(v); };
     cancel.onclick = () => finish(false); ok.onclick = () => finish(true);
     const ref = openDialog(dlg);
+    setTimeout(() => ok.focus(), 20);
+  });
+}
+
+function overwriteDialog(name) {
+  return new Promise(resolve => {
+    const dlg = el('div','dialog');
+    dlg.appendChild(el('h3','dlg-title','目标已存在'));
+    const msg = el('p','dlg-sub','文件已存在：' + name + '。覆盖前会把旧文件移入回收站（.Trash）备份。');
+    msg.style.wordBreak = 'break-all';
+    dlg.appendChild(msg);
+    const act = el('div','dlg-actions');
+    const skip = el('button','btn ghost','跳过');
+    const all = el('button','btn','全部覆盖');
+    const ok = el('button','btn primary','覆盖');
+    act.append(skip, all, ok); dlg.appendChild(act);
+    let done = false;
+    const finish = v => { if (done) return; done = true; ref.close(); resolve(v); };
+    skip.onclick = () => finish('skip');
+    all.onclick = () => finish('all');
+    ok.onclick = () => finish('overwrite');
+    const ref = openDialog(dlg);
+    dlg._onClose = () => { finish('skip'); return true; };
     setTimeout(() => ok.focus(), 20);
   });
 }
@@ -927,7 +951,7 @@ async function openEditor(en) {
     if (!canWrite || !editing || saving || !loaded) return;
     saving = true; if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '保存中…'; }
     try {
-      const r = await fetch(currentRawUrl(en.name) + '?enc=' + encodeURIComponent(encSave.value), {method:'PUT', headers:{'Content-Type':'text/plain; charset=utf-8'}, body:ta.value});
+      const r = await fetch(currentRawUrl(en.name) + '?enc=' + encodeURIComponent(encSave.value) + '&overwrite', {method:'PUT', headers:{'Content-Type':'text/plain; charset=utf-8'}, body:ta.value});
       let j = {}; try { j = await r.json(); } catch {}
       if (!r.ok) throw new Error((j.error || '').includes('not representable') ? '所选编码无法表示部分字符，请改用 UTF-8 保存或删除相关字符' : (j.error || ('HTTP ' + r.status)));
       curEnc = encSave.value; encRead.value = curEnc;
@@ -986,11 +1010,13 @@ $('upClose').innerHTML = SVG.close;
 $('upClose').onclick = () => { if (!upPanel.active) $('uploadPanel').classList.remove('show'); };
 function upPaint(it) {
   const d = it.dom; if (!d) return;
-  d.fill.style.width = (it.state === 'ok' ? 100 : it.pct || 0) + '%';
+  d.fill.style.width = (it.state === 'ok' ? 100 : it.state === 'skip' ? 100 : it.pct || 0) + '%';
   d.item.classList.toggle('err', it.state === 'err');
+  d.item.classList.toggle('skip', it.state === 'skip');
   d.st.classList.toggle('ok', it.state === 'ok');
   d.st.classList.toggle('err', it.state === 'err');
-  d.st.textContent = it.state === 'ok' ? '完成' : it.state === 'err' ? '失败' : it.state === 'wait' ? '等待' : (it.pct || 0) + '%';
+  d.st.classList.toggle('skip', it.state === 'skip');
+  d.st.textContent = it.state === 'ok' ? '完成' : it.state === 'err' ? '失败' : it.state === 'skip' ? '已跳过' : it.state === 'wait' ? '等待' : (it.pct || 0) + '%';
   d.st.title = it.state === 'err' ? (it.msg || '') : '';
 }
 function upRender() {
@@ -1032,7 +1058,11 @@ function xhrPut(url, file, it) {
     };
     x.onload = () => {
       if (x.status >= 200 && x.status < 300) resolve();
-      else { let m = 'HTTP ' + x.status; try { const j = JSON.parse(x.responseText); if (j.error) m = j.error; } catch {} reject(new Error(m)); }
+      else {
+        let m = 'HTTP ' + x.status, code = '';
+        try { const j = JSON.parse(x.responseText); if (j.error) m = j.error; if (j.code) code = j.code; } catch {}
+        const err = new Error(m); err.status = x.status; err.code = code; reject(err);
+      }
     };
     x.onerror = () => reject(new Error('网络错误'));
     x.send(file);
@@ -1059,15 +1089,29 @@ async function uploadMany(files) {
   $('upList').scrollTop = 0;
   upRender();
   const created = new Set();
-  let okCount = 0;
+  let okCount = 0, overwriteAll = false;
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     it.state = 'up'; it.pct = 0; upPaint(it); upFollow(i); upRender();
+    let skipped = false;
     try {
       if (it.rel.includes('/')) await ensureDirs(it.rel, created);
       const destSegs = segsOfPath(state.path).concat(it.rel.split('/'));
-      await xhrPut('/' + encodePath(destSegs), it.file, it);
-      it.state = 'ok'; upPaint(it); okCount++;
+      const destUrl = '/' + encodePath(destSegs);
+      try {
+        await xhrPut(destUrl, it.file, it);
+      } catch (e) {
+        if (e.code !== 'exists') throw e;
+        let act = overwriteAll ? 'all' : await overwriteDialog(it.rel);
+        if (act === 'all') overwriteAll = true;
+        if (act === 'skip') {
+          skipped = true; it.state = 'skip'; upPaint(it);
+        } else {
+          it.state = 'up'; it.pct = 0; upPaint(it);
+          await xhrPut(destUrl + '?overwrite', it.file, it);
+        }
+      }
+      if (!skipped) { it.state = 'ok'; upPaint(it); okCount++; }
     } catch (e) {
       it.state = 'err'; it.msg = e.message; upPaint(it); toast(`${it.rel}: ${e.message}`, 'err');
     }

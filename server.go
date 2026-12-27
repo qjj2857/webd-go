@@ -909,6 +909,67 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full st
 	_, _ = out.Write([]byte(text))
 }
 
+// overwriteRequested reports whether the client explicitly asked to replace an
+// existing file (?overwrite / ?overwrite=1). A value of 0/false means no.
+func overwriteRequested(r *http.Request) bool {
+	vals, ok := r.URL.Query()["overwrite"]
+	if !ok {
+		return false
+	}
+	if len(vals) == 0 {
+		return true
+	}
+	v := strings.TrimSpace(vals[0])
+	return v == "" || parseBool(v)
+}
+
+// raOffOffset extracts the resume offset from the legacy webd RaOff header
+// ("bytes=<start base36>/<total base36>"), or 0 when absent/invalid.
+func raOffOffset(r *http.Request) int64 {
+	h := strings.TrimSpace(r.Header.Get("RaOff"))
+	if h == "" {
+		return 0
+	}
+	if i := strings.IndexByte(h, '='); i >= 0 {
+		if parts := strings.SplitN(h[i+1:], "/", 2); len(parts) == 2 {
+			if n, err := strconv.ParseInt(parts[0], 36, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// moveToTrash moves full (share-relative rel) into .Trash keeping its parent
+// directory hierarchy, and returns the trash path plus its /-relative name.
+func (s *Server) moveToTrash(full, rel string) (string, string, error) {
+	parentRel := path.Dir(rel)
+	if parentRel == "." {
+		parentRel = ""
+	}
+	trashDir := filepath.Join(s.root, ".Trash", filepath.FromSlash(parentRel))
+	if err := os.MkdirAll(trashDir, 0755); err != nil {
+		return "", "", err
+	}
+	base := path.Base(rel)
+	ts := time.Now().Unix()
+	for {
+		destBase := fmt.Sprintf(".%d.%s", ts, base)
+		dest := filepath.Join(trashDir, destBase)
+		_, err := os.Lstat(dest)
+		if os.IsNotExist(err) {
+			if err := os.Rename(full, dest); err != nil {
+				return "", "", err
+			}
+			return dest, path.Join("/.Trash", parentRel, destBase), nil
+		}
+		if err != nil {
+			return "", "", err
+		}
+		ts++
+	}
+}
+
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	perm, _, _, _ := s.auth(r)
 	if !perm.Has(PermU) {
@@ -928,6 +989,20 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "bad path")
 		return
 	}
+	encName := ""
+	if r.Method == http.MethodPut {
+		encName = r.URL.Query().Get("enc")
+	}
+	editorSave := encName != ""
+	// Uploads directly into the share root are refused unless explicitly
+	// allowed. This catches curl with hash-route URLs
+	// (http://host:9212/#/dir/ silently becomes PUT /file). Editor saves
+	// (PUT ?enc=) are exempt so editing root-level text files keeps working.
+	if !s.cfg.AllowRootUpload && !strings.Contains(rel, "/") && !editorSave {
+		dlog("reject upload to root %s ip=%s (AllowRootUpload=false)", rel, clientIP(r))
+		httpErr(w, 400, "upload to root directory is disabled")
+		return
+	}
 	dir := filepath.Dir(full)
 	st, err := os.Stat(dir)
 	if err != nil || !st.IsDir() {
@@ -938,10 +1013,38 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 409, "target is a directory")
 		return
 	}
+	targetExists := false
+	if _, err := os.Lstat(full); err == nil {
+		targetExists = true
+	}
+	offset := raOffOffset(r)
+	if offset > 0 && targetExists {
+		if st, err := os.Stat(full); err != nil || offset > st.Size() {
+			httpErr(w, 400, "bad resume offset")
+			return
+		}
+	}
+	if editorSave && normEnc(encName) == "" {
+		httpErr(w, 400, "unsupported encoding")
+		return
+	}
+	// Overwriting an existing file requires an explicit signal: the web UI
+	// asks the user and retries with ?overwrite, while curl/wget must add
+	// ?overwrite themselves. Legacy uploads carrying RaOff are part of the
+	// original protocol (resume/chunked upload) and imply overwrite consent.
+	legacyUpload := strings.TrimSpace(r.Header.Get("RaOff")) != ""
+	if targetExists && !overwriteRequested(r) && !legacyUpload {
+		dlog("reject overwrite %s ip=%s (need ?overwrite)", rel, clientIP(r))
+		writeJSON(w, 409, map[string]string{
+			"error": "file already exists; add ?overwrite to replace it",
+			"code":  "exists",
+		})
+		return
+	}
 
 	// Editor save with a chosen encoding: body is UTF-8 text, convert before writing.
 	var body io.Reader = r.Body
-	if encName := r.URL.Query().Get("enc"); encName != "" && r.Method == http.MethodPut {
+	if editorSave && r.Method == http.MethodPut {
 		r.Body = http.MaxBytesReader(w, r.Body, maxEditSize+1)
 		data, err := io.ReadAll(r.Body)
 		if err != nil || len(data) > maxEditSize {
@@ -960,77 +1063,77 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		body = bytes.NewReader(out)
 	}
 
-	// Old webd upload protocol resumes at RaOff: bytes=<start base36>/<total base36>.
-	offset := int64(0)
-	if h := r.Header.Get("RaOff"); h != "" {
-		h = strings.TrimSpace(h)
-		if i := strings.IndexByte(h, '='); i >= 0 {
-			if parts := strings.SplitN(h[i+1:], "/", 2); len(parts) == 2 {
-				if n, err := strconv.ParseInt(parts[0], 36, 64); err == nil && n > 0 {
-					offset = n
-				}
-			}
-		}
+	// Receive the whole body into a temp file first (for legacy resume, copy
+	// the kept prefix first). Nothing on disk changes if the transfer fails.
+	tmp, err := os.CreateTemp(dir, ".webd-upload-*")
+	if err != nil {
+		internalErr(w, "create upload temp "+rel, err)
+		return
 	}
-
+	tmpName := tmp.Name()
+	var werr error
 	if offset > 0 {
-		if st, err := os.Stat(full); err != nil || offset > st.Size() {
-			httpErr(w, 400, "bad resume offset")
-			return
-		}
-		f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE, 0644)
-		if err != nil {
-			internalErr(w, "open upload target "+rel, err)
-			return
-		}
-		if _, err = f.Seek(offset, io.SeekStart); err == nil {
-			var n int64
-			n, err = io.Copy(f, body)
-			if err == nil {
-				err = f.Truncate(offset + n)
-			}
-		}
-		cerr := f.Close()
-		if err == nil {
-			err = cerr
-		}
-		if err != nil {
-			internalErr(w, "resume upload "+rel, err)
-			return
-		}
-	} else {
-		tmp, err := os.CreateTemp(dir, ".webd-upload-*")
-		if err != nil {
-			internalErr(w, "create upload temp "+rel, err)
-			return
-		}
-		_, err = io.Copy(tmp, body)
-		cerr := tmp.Close()
-		if err == nil {
-			err = cerr
-		}
-		if err == nil {
-			err = os.Chmod(tmp.Name(), 0644)
-		}
-		if err == nil {
-			err = os.Rename(tmp.Name(), full)
-		}
-		if err != nil {
-			os.Remove(tmp.Name())
-			internalErr(w, "finish upload "+rel, err)
-			return
+		src, oerr := os.Open(full)
+		if oerr != nil {
+			werr = oerr
+		} else {
+			_, werr = io.CopyN(tmp, src, offset)
+			src.Close()
 		}
 	}
+	if werr == nil {
+		_, werr = io.Copy(tmp, body)
+	}
+	cerr := tmp.Close()
+	if werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmpName, 0644)
+	}
+	if werr != nil {
+		os.Remove(tmpName)
+		internalErr(w, "finish upload "+rel, werr)
+		return
+	}
 
-	// Old upload URL: /path/file?N<base36 mtime>
+	// All overwrites keep the old file in .Trash (same hierarchy as delete)
+	// before the new content is moved into place.
+	var backupPath string
+	if targetExists {
+		dest, trashRel, berr := s.moveToTrash(full, rel)
+		if berr != nil {
+			os.Remove(tmpName)
+			internalErr(w, "backup overwritten file "+rel, berr)
+			return
+		}
+		backupPath = dest
+		dlog("backup overwritten %s -> %s ip=%s", rel, trashRel, clientIP(r))
+	}
+	if err := os.Rename(tmpName, full); err != nil {
+		os.Remove(tmpName)
+		if backupPath != "" {
+			if rerr := os.Rename(backupPath, full); rerr != nil {
+				dlog("restore backup of %s failed: %v", rel, rerr)
+			}
+		}
+		internalErr(w, "finish upload "+rel, err)
+		return
+	}
+
+	// Old upload URL: /path/file?N<base36 mtime> (possibly with &overwrite)
 	if rawq := r.URL.RawQuery; strings.HasPrefix(rawq, "N") {
-		if ts, err := strconv.ParseInt(rawq[1:], 36, 64); err == nil && ts > 0 {
+		first := rawq
+		if i := strings.IndexByte(first, '&'); i >= 0 {
+			first = first[:i]
+		}
+		if ts, err := strconv.ParseInt(first[1:], 36, 64); err == nil && ts > 0 {
 			t := time.Unix(ts, 0)
 			_ = os.Chtimes(full, t, t)
 		}
 	}
 	if st, err := os.Stat(full); err == nil {
-		dlog("upload %s size=%d offset=%d enc=%q ip=%s", rel, st.Size(), offset, r.URL.Query().Get("enc"), clientIP(r))
+		dlog("upload %s size=%d offset=%d enc=%q overwrite=%v ip=%s", rel, st.Size(), offset, r.URL.Query().Get("enc"), targetExists, clientIP(r))
 	}
 	w.WriteHeader(200)
 }
@@ -1336,31 +1439,11 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Move to .Trash/<original directory>/.<timestamp>.<name>, keeping hierarchy.
-		parentRel := path.Dir(rel)
-		if parentRel == "." {
-			parentRel = ""
-		}
-		trashDir := filepath.Join(s.root, ".Trash", filepath.FromSlash(parentRel))
-		if err := os.MkdirAll(trashDir, 0755); err != nil {
-			internalErr(w, "trash dir "+parentRel, err)
-			return
-		}
-		base := path.Base(rel)
-		ts := time.Now().Unix()
-		var dest, destBase string
-		for {
-			destBase = fmt.Sprintf(".%d.%s", ts, base)
-			dest = filepath.Join(trashDir, destBase)
-			if _, err := os.Stat(dest); os.IsNotExist(err) {
-				break
-			}
-			ts++
-		}
-		if err := os.Rename(full, dest); err != nil {
+		_, trashRel, err := s.moveToTrash(full, rel)
+		if err != nil {
 			internalErr(w, "trash "+rel, err)
 			return
 		}
-		trashRel := path.Join("/.Trash", parentRel, destBase)
 		dlog("delete %s -> %s ip=%s", rel, trashRel, clientIP(r))
 		writeJSON(w, 200, map[string]string{"trashed": trashRel})
 	}

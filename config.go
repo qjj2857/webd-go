@@ -89,6 +89,13 @@ type Config struct {
 	MaxSpeed     int64
 	MaxConnSpeed int64
 	Bans         map[string]int64
+	// AllowRootUpload permits uploading files directly into the share root.
+	// It is false by default (root uploads are refused), which guards against
+	// accidentally pasting a hash-route browser URL such as
+	// http://host:9212/#/dir/ into curl, silently uploading to / instead of
+	// /dir/. Online text editor saves (PUT ?enc=) are not affected. Set it to
+	// true only when root uploads are really needed.
+	AllowRootUpload bool
 	// Hosts lists extra hostnames (e.g. a DDNS domain or a reverse-proxy public
 	// name) on which browser write requests are accepted, in addition to IP
 	// literals, localhost and this machine's hostname.
@@ -208,6 +215,12 @@ func loadConfigFile(cfg *Config, path string) error {
 					}
 				}
 			}
+		case "webd.allowrootupload":
+			cfg.AllowRootUpload = len(toks) == 1 || parseBool(toks[1])
+		case "webd.norootupload":
+			// Deprecated alias: root uploads are blocked by default now, so the
+			// old switch only matters when it explicitly says false.
+			cfg.AllowRootUpload = !(len(toks) == 1 || parseBool(toks[1]))
 		}
 	}
 	return sc.Err()
@@ -235,7 +248,7 @@ func loadConfig() (*Config, error) {
 	}
 	fs := flag.NewFlagSet("webd-go", flag.ContinueOnError)
 	var confPath, root, guest, browser string
-	var hide, debug, showHelp bool
+	var hide, debug, showHelp, allowRootUpload, noRootUpload bool
 	var listens, users, hosts multiFlag
 	fs.StringVar(&confPath, "c", "", "config file path")
 	fs.StringVar(&root, "w", "", "web root directory")
@@ -244,6 +257,8 @@ func loadConfig() (*Config, error) {
 	fs.BoolVar(&hide, "h", false, "hide window and tray icon (kept for webd compatibility)")
 	fs.BoolVar(&debug, "debug", false, "enable debug logging")
 	fs.BoolVar(&showHelp, "help", false, "show this help and exit")
+	fs.BoolVar(&allowRootUpload, "allowrootupload", false, "allow uploading files directly into the share root (blocked by default)")
+	fs.BoolVar(&noRootUpload, "norootupload", false, "deprecated: root uploads are blocked by default; kept for compatibility")
 	fs.Var(&listens, "l", "listen address, repeatable")
 	fs.Var(&users, "u", "perms:user:pass, repeatable")
 	fs.Var(&hosts, "host", "extra trusted hostname for browser writes, repeatable")
@@ -299,6 +314,12 @@ func loadConfig() (*Config, error) {
 	}
 	if debug {
 		cfg.Debug = true
+	}
+	if allowRootUpload {
+		cfg.AllowRootUpload = true
+	}
+	if noRootUpload {
+		cfg.AllowRootUpload = false
 	}
 	if browser != "" {
 		cfg.Browser = browser
