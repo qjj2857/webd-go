@@ -82,7 +82,7 @@ type Config struct {
 	Path         string
 	Listen       []string
 	Users        []User
-	Guest        Perm
+	Guest        Perm // unauthenticated permissions, used as-is even when Users exist
 	Hide         bool
 	Debug        bool
 	Browser      string

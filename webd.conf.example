@@ -14,7 +14,8 @@ Webd.User rlumSD admin yourpassword
 # Webd.User rl guestuser guestpass
 
 # 未登录访客权限，默认 rl；设置为 0 表示禁用访客
-# 配置了用户后，未登录访客只能用 wget/curl 下载（需要 r 权限），无法进入网页界面
+# 未登录访客完全按这里的权限生效（即使配置了用户也不会自动降级）
+# 只想让访客用 wget/curl 下载已知文件、不能列目录/进网页界面时，写成 Webd.Guest r
 Webd.Guest rl
 
 # 登录失败封禁记录由程序自动维护，请勿手工添加；用户名密码连续输错 3 次会封禁该 IP 1 小时

@@ -84,10 +84,11 @@ func TestHTTPFlow(t *testing.T) {
 		return w
 	}
 
-	// guest cannot list/open web UI when users are configured, but can still download with wget/curl
+	// guest permissions follow Webd.Guest even when users are configured:
+	// rl can list and download, but has no upload/delete rights.
 	w := do("GET", "/api/list?path=/NUC/old/", "", "", "", nil)
-	if w.Code != 403 || !strings.Contains(w.Body.String(), `"perms":"r"`) {
-		t.Fatalf("guest list should be 403 with read-only perms: %d %s", w.Code, w.Body)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"perms":"rl"`) || !strings.Contains(w.Body.String(), "a.txt") {
+		t.Fatalf("guest list should follow Webd.Guest (rl): %d %s", w.Code, w.Body)
 	}
 	w = do("GET", "/NUC/old/a.txt", "", "", "", nil)
 	if w.Code != 200 || w.Body.String() != "hello" {
@@ -746,7 +747,7 @@ func TestBasicAuthNoBanAndGuestWget(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "file.txt"), []byte("hello wget"), 0644)
 	confPath := filepath.Join(t.TempDir(), "webd.conf")
 	os.WriteFile(confPath, []byte("Webd.User rl admin secret\n"), 0644)
-	cfg := &Config{Root: root, Path: confPath, Guest: PermR | PermL, Users: []User{{Name: "admin", Pass: "secret", Perms: PermR | PermL | PermU}}}
+	cfg := &Config{Root: root, Path: confPath, Guest: PermR, Users: []User{{Name: "admin", Pass: "secret", Perms: PermR | PermL | PermU}}}
 	srv := newServer(cfg)
 	do := func(method, target, user, pass string, hdr map[string]string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, nil)
@@ -1405,6 +1406,53 @@ func TestExistsAPI(t *testing.T) {
 	}
 	if w := do("POST", "/api/exists?path=%2Fsub", true); w.Code != 405 {
 		t.Fatalf("POST exists probe: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestGuestPermsFollowConfig(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "a.txt"), []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	users := []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}
+	req := func(srv *Server, method, target, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	// Guest permissions are used exactly as configured, even when users exist.
+	srv := newServer(&Config{Root: root, Guest: PermR | PermL | PermU | PermM, Users: users})
+	if w := req(srv, "GET", "/api/list?path=/sub/", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"perms":"rlum"`) || !strings.Contains(w.Body.String(), "a.txt") {
+		t.Fatalf("guest list with configured perms: %d %s", w.Code, w.Body)
+	}
+	if w := req(srv, "PUT", "/sub/guest.txt", "guest"); w.Code != 200 {
+		t.Fatalf("guest upload with configured u: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "sub", "guest.txt")); string(b) != "guest" {
+		t.Fatalf("guest upload content: %q", b)
+	}
+	if w := req(srv, "POST", "/sub/newdir?mkdir", ""); w.Code != 200 {
+		t.Fatalf("guest mkdir with configured m: %d %s", w.Code, w.Body)
+	}
+	// Guest limited to r can download known paths but cannot list or upload.
+	srvR := newServer(&Config{Root: root, Guest: PermR, Users: users})
+	if w := req(srvR, "GET", "/api/list?path=/sub/", ""); w.Code != 403 || !strings.Contains(w.Body.String(), `"perms":"r"`) {
+		t.Fatalf("guest r list: %d %s", w.Code, w.Body)
+	}
+	if w := req(srvR, "GET", "/sub/a.txt", ""); w.Code != 200 || w.Body.String() != "hello" {
+		t.Fatalf("guest r download: %d %q", w.Code, w.Body)
+	}
+	if w := req(srvR, "PUT", "/sub/x.txt", "x"); w.Code != 403 {
+		t.Fatalf("guest r upload should be 403: %d %s", w.Code, w.Body)
+	}
+	// Guest 0 disables anonymous access entirely.
+	srvOff := newServer(&Config{Root: root, Guest: 0, Users: users})
+	if w := req(srvOff, "GET", "/sub/a.txt", ""); w.Code != 403 {
+		t.Fatalf("guest disabled download: %d %s", w.Code, w.Body)
 	}
 }
 

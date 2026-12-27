@@ -331,8 +331,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// requests or into removing the ban):
 	//   - Anonymous requests with no credentials (e.g. plain wget/curl download
 	//     of a known path) never increment any failure counter and are served
-	//     with guest permissions (Guest & r when users exist). Missing auth
-	//     headers are never treated as a failed login.
+	//     with the configured guest permissions (Webd.Guest, even when users
+	//     exist). Missing auth headers are never treated as a failed login.
 	//   - Only repeated WRONG credentials from an IP trigger a ban: 3 failed web
 	//     logins or 30 failed Basic auth attempts within 10 minutes (separate
 	//     counters; see recordFail / recordBasicFail).
@@ -497,9 +497,10 @@ func passEqual(a, b string) bool {
 }
 
 // auth resolves permissions for a request. Intentional design notes:
-//   - No Authorization header and no session cookie -> guest permissions, with
-//     NO failure counting: anonymous wget/curl downloads keep working even
-//     after other clients on the same NAT sent wrong Basic credentials.
+//   - No Authorization header and no session cookie -> guest permissions
+//     (exactly Webd.Guest, whether or not users are configured), with NO
+//     failure counting: anonymous wget/curl downloads keep working even after
+//     other clients on the same NAT sent wrong Basic credentials.
 //   - Wrong Basic credentials are counted separately via recordBasicFail with
 //     a high threshold (30 per 10 minutes); a valid login/Basic clears both
 //     login and Basic failure counters.
@@ -531,15 +532,10 @@ func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
 			return sess.perms, sess.user, true, false
 		}
 	}
-	guest := s.cfg.Guest
-	if len(s.cfg.Users) > 0 {
-		// Anonymous visitors (no credentials at all, e.g. wget/curl) keep only
-		// read permission when guest has r, so they can download known paths
-		// but cannot enter the web UI or list directories. This branch must not
-		// record a failure: anonymous access is not a failed login.
-		guest &= PermR
-	}
-	return guest, "", false, false
+	// Anonymous visitors get exactly the configured Webd.Guest permissions,
+	// whether or not Webd.User entries exist. This branch never records a
+	// failure: anonymous wget/curl downloads are not failed logins.
+	return s.cfg.Guest, "", false, false
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
