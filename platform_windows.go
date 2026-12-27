@@ -66,6 +66,7 @@ const (
 	idFolder = 102
 	idExit   = 103
 	idShow   = 104
+	idReload = 105
 	idCopy   = 200
 )
 
@@ -247,6 +248,7 @@ var (
 	procSetFocus    = user32.NewProc("SetFocus")
 	procPolyline    = gdi32.NewProc("Polyline")
 	procPolygon     = gdi32.NewProc("Polygon")
+	procMessageBox  = user32.NewProc("MessageBoxW")
 
 	guiHWnd    uintptr
 	guiURL     string
@@ -264,6 +266,9 @@ var (
 	guiDown    int
 	guiCopied  = -1
 	guiStats   *tracker
+	guiSrv     *Server
+	guiMsg     string
+	guiMsgErr  bool
 	guiHits    []hitItem
 	guiL       guiLayout
 
@@ -277,17 +282,17 @@ type hitItem struct {
 }
 
 type guiLayout struct {
-	w, h                        int32
-	icon                        rect
-	title, subGreen, subMuted   rect
-	dotHalo, dotCore            rect
-	card1, card2, card3         rect
-	sec1, sec2, sec3, total3    rect
-	chart                       rect
-	rows, pills                 []rect
-	connRows                    [3]rect
-	labels, values              [3]rect
-	btnOpen, btnFolder, btnExit rect
+	w, h                                   int32
+	icon                                   rect
+	title, subGreen, subMuted              rect
+	dotHalo, dotCore                       rect
+	card1, card2, card3                    rect
+	sec1, sec2, sec3, total3               rect
+	chart                                  rect
+	rows, pills                            []rect
+	connRows                               [3]rect
+	labels, values                         [3]rect
+	btnOpen, btnFolder, btnReload, btnExit rect
 }
 
 var guiLabels = [3]string{"共享目录", "下载限速", "上传速度"}
@@ -417,6 +422,7 @@ func showTrayMenu() {
 	hmenu, _, _ := procCreateMenu.Call()
 	procAppendMenu.Call(hmenu, mfString, idOpen, uintptr(unsafe.Pointer(utf16("打开网盘"))))
 	procAppendMenu.Call(hmenu, mfString, idShow, uintptr(unsafe.Pointer(utf16("显示窗口"))))
+	procAppendMenu.Call(hmenu, mfString, idReload, uintptr(unsafe.Pointer(utf16("重载配置"))))
 	procAppendMenu.Call(hmenu, mfString, idExit, uintptr(unsafe.Pointer(utf16("退出"))))
 	var pt point
 	procGetCursor.Call(uintptr(unsafe.Pointer(&pt)))
@@ -429,6 +435,8 @@ func showTrayMenu() {
 		openURL(guiURL)
 	case idShow:
 		procShowWin.Call(guiHWnd, swShowNormal)
+	case idReload:
+		guiReloadConfig()
 	case idExit:
 		quitGUI()
 	}
@@ -624,6 +632,7 @@ func guiBuildLayout() {
 	btnY := card3Top + card3H + 18
 	L.btnOpen = sr(28, btnY, 160, 42)
 	L.btnFolder = sr(200, btnY, 136, 42)
+	L.btnReload = sr(348, btnY, 136, 42)
 	L.btnExit = sr(28+cardW-112, btnY, 112, 42)
 	L.h = s(btnY + 42 + 18)
 
@@ -632,6 +641,7 @@ func guiBuildLayout() {
 	add := func(id int, r rect) { guiHits = append(guiHits, hitItem{id, r}) }
 	add(idOpen, L.btnOpen)
 	add(idFolder, L.btnFolder)
+	add(idReload, L.btnReload)
 	add(idExit, L.btnExit)
 	for i := 0; i < len(guiURLs); i++ {
 		add(idCopy+i, L.pills[i])
@@ -675,7 +685,15 @@ func guiPaint(hwnd uintptr) {
 	gx := L.subGreen.L + guiTextW(mem, "服务运行中", fontSubB)
 	sm := L.subMuted
 	sm.L = gx
-	guiText(mem, "  ·  关闭窗口后隐藏到托盘，右键托盘图标可退出", sm, fontSub, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
+	if guiMsg != "" {
+		mc := colGreen
+		if guiMsgErr {
+			mc = colRed
+		}
+		guiText(mem, "  ·  "+guiMsg, sm, fontSub, mc, dtSingleLine|dtVCenter|dtEndEllipsis|dtNoPrefix)
+	} else {
+		guiText(mem, "  ·  关闭窗口后隐藏到托盘，右键托盘图标可退出", sm, fontSub, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
+	}
 
 	// URLs card
 	guiRoundFill(mem, L.card1, s(14), colCard, colBorder)
@@ -759,6 +777,15 @@ func guiPaint(hwnd uintptr) {
 	guiRoundFill(mem, L.btnFolder, s(12), bg, border)
 	guiText(mem, "打开目录", L.btnFolder, fontBtn, fg, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
 
+	bg, border, fg = colCard, colBtn2, colAccent
+	if guiDown == idReload {
+		bg = cr(0xE3E4FB)
+	} else if guiHover == idReload {
+		bg = colBtn2Hov
+	}
+	guiRoundFill(mem, L.btnReload, s(12), bg, border)
+	guiText(mem, "重载配置", L.btnReload, fontBtn, fg, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+
 	bg, border, fg = colCard, colBtn2, colMuted
 	if guiDown == idExit {
 		bg, border, fg = colRedBg, colRed, colRed
@@ -804,6 +831,8 @@ func guiClick(id int) {
 		openURL(guiURL)
 	case id == idFolder:
 		openFolder()
+	case id == idReload:
+		guiReloadConfig()
 	case id == idExit:
 		quitGUI()
 	case id >= idCopy && id-idCopy < len(guiURLs):
@@ -825,8 +854,12 @@ func guiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	case wmTimer:
 		if wParam != 3 {
 			procKillTimer.Call(hwnd, wParam)
-			if wParam == 1 {
+			switch wParam {
+			case 1:
 				guiCopied = -1
+			case 4:
+				guiMsg = ""
+				guiMsgErr = false
 			}
 		}
 		guiInvalidate()
@@ -872,6 +905,8 @@ func guiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			openURL(guiURL)
 		case idFolder:
 			openFolder()
+		case idReload:
+			guiReloadConfig()
 		case idExit:
 			quitGUI()
 		}
@@ -928,6 +963,50 @@ func loadAppIcon(hinst uintptr) uintptr {
 	return h
 }
 
+func guiSpeedText(n int64) string {
+	if n <= 0 {
+		return "不限"
+	}
+	return fmtSize(n) + "/s"
+}
+
+// guiReloadConfig re-reads the config file and applies hot-reloadable settings.
+// Restart-only settings (share root, listen addresses, hide window) are left
+// unchanged; the header briefly reports what happened.
+func guiReloadConfig() {
+	if guiSrv == nil {
+		return
+	}
+	rep, err := guiSrv.ReloadConfig()
+	if err != nil {
+		guiMsg = "重载失败"
+		guiMsgErr = true
+		guiInvalidate()
+		procMessageBox.Call(guiHWnd,
+			uintptr(unsafe.Pointer(utf16("重载配置失败：\n"+err.Error()))),
+			uintptr(unsafe.Pointer(utf16("webd-go"))), 0x10) // MB_ICONERROR
+		procSetTimer.Call(guiHWnd, 4, 5000, 0)
+		guiInvalidate()
+		return
+	}
+	lc := guiSrv.liveCfg()
+	guiBrowser = lc.browser
+	guiVals[1] = "总速度 " + guiSpeedText(lc.maxSpeed) + "  ·  单连接 " + guiSpeedText(lc.maxConnSpeed)
+	guest := rep.Guest.String()
+	if rep.Guest == 0 {
+		guest = "禁用"
+	}
+	guiMsg = fmt.Sprintf("配置已重载 · 用户 %d · 访客 %s", rep.Users, guest)
+	if len(rep.RestartOnly) > 0 {
+		guiMsg += "（部分修改需重启生效）"
+	}
+	guiMsgErr = false
+	procSetTimer.Call(guiHWnd, 4, 6000, 0)
+	guiInvalidate()
+	dlog("GUI reloaded config: users=%d guest=%s maxSpeed=%d maxConnSpeed=%d restartIgnored=%v",
+		rep.Users, rep.Guest, rep.MaxSpeed, rep.MaxConnSpeed, rep.RestartOnly)
+}
+
 func runWindowsGUI(cfg *Config, s *Server, urls []string, stop func()) {
 	runtime.LockOSThread()
 	procSetDpiAware.Call()
@@ -935,15 +1014,10 @@ func runWindowsGUI(cfg *Config, s *Server, urls []string, stop func()) {
 		guiDpi = float64(dpi) / 96.0
 	}
 	guiURL, guiURLs, guiRoot, guiBrowser, guiStop, guiStats = urls[0], urls, cfg.Root, cfg.Browser, stop, s.stats
-	speed := func(n int64) string {
-		if n <= 0 {
-			return "不限"
-		}
-		return fmtSize(n) + "/s"
-	}
+	guiSrv = s
 	guiVals = [3]string{
 		guiRoot,
-		"总速度 " + speed(cfg.MaxSpeed) + "  ·  单连接 " + speed(cfg.MaxConnSpeed),
+		"总速度 " + guiSpeedText(cfg.MaxSpeed) + "  ·  单连接 " + guiSpeedText(cfg.MaxConnSpeed),
 		"不限速",
 	}
 

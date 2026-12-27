@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -335,7 +336,10 @@ func TestEncoding(t *testing.T) {
 		t.Fatalf("gbk bytes: % x", b)
 	}
 	// save as UTF-16 LE with BOM, auto-detected on read
-	w = do("PUT", "/u16.txt?enc=utf-16le", "hi")
+	if err := os.WriteFile(filepath.Join(root, "u16.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	w = do("PUT", "/u16.txt?enc=utf-16le&overwrite", "hi")
 	if w.Code != 200 {
 		t.Fatalf("save utf16: %d %s", w.Code, w.Body)
 	}
@@ -1107,7 +1111,7 @@ func TestNoConfigCreationAndLossyEncoding(t *testing.T) {
 }
 
 func TestPaceLimiter(t *testing.T) {
-	if newPace(0) != nil {
+	if p := newPace(0); p == nil || p.take(100) != 0 {
 		t.Fatal("zero rate should disable pacing")
 	}
 	p := newPace(1000) // 1000 B/s
@@ -1118,12 +1122,36 @@ func TestPaceLimiter(t *testing.T) {
 	if d < 80*time.Millisecond || d > 150*time.Millisecond {
 		t.Fatalf("take wait = %v, want ~100ms", d)
 	}
+	// setRate updates a live pace and resets its schedule.
+	p.setRate(2000)
+	if d := p.take(100); d > time.Millisecond {
+		t.Fatalf("first take after setRate should not wait, got %v", d)
+	}
+	if d := p.take(100); d < 35*time.Millisecond || d > 85*time.Millisecond {
+		t.Fatalf("take wait after doubling rate = %v, want ~50ms", d)
+	}
 	var buf bytes.Buffer
-	lw := newLimitWriter(&buf, newPace(1<<20), nil)
+	lw := newLimitWriter(&buf, func() int64 { return 1 << 20 }, nil)
 	payload := bytes.Repeat([]byte("x"), 30000)
 	n, err := lw.Write(payload)
 	if err != nil || n != len(payload) || buf.Len() != len(payload) {
 		t.Fatalf("limitWriter: n=%d err=%v len=%d", n, err, buf.Len())
+	}
+	// A limit changed while a writer is active (live reload) takes effect on
+	// the next write without recreating the writer.
+	connRate := int64(0)
+	var buf2 bytes.Buffer
+	lw2 := newLimitWriter(&buf2, func() int64 { return connRate }, newPace(0))
+	if _, err := lw2.Write([]byte("fast")); err != nil {
+		t.Fatal(err)
+	}
+	connRate = 20 * 1024 // 20KB/s -> ~100ms per 2048-byte chunk
+	start := time.Now()
+	if _, err := lw2.Write(bytes.Repeat([]byte("y"), 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d < 60*time.Millisecond {
+		t.Fatalf("updated connection rate was not applied to active writer: %v", d)
 	}
 }
 
@@ -1344,6 +1372,13 @@ func TestOverwriteGuard(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(root, "legacy.txt")); string(b) != "abXY" {
 		t.Fatalf("resume content: %q", b)
 	}
+	// RaOff resume against a missing target must be a client error, not 500
+	if w := do("POST", "/missing-resume.txt", "XY", map[string]string{"RaOff": "bytes=" + off + "/6"}); w.Code != 400 {
+		t.Fatalf("RaOff missing target: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(root, "missing-resume.txt")); err == nil {
+		t.Fatal("RaOff missing target should not create a file")
+	}
 	// legacy ?N mtime still works together with &overwrite
 	off4 := strconv.FormatInt(4, 36)
 	mtime := strconv.FormatInt(1700000000, 36)
@@ -1456,6 +1491,258 @@ func TestGuestPermsFollowConfig(t *testing.T) {
 	}
 }
 
+func TestConfigReloadHotFields(t *testing.T) {
+	work := t.TempDir()
+	root := filepath.Join(work, "root")
+	other := filepath.Join(work, "other")
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(other, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "a.txt"), []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(work, "webd.conf")
+	writeConf := func(lines ...string) {
+		t.Helper()
+		if err := os.WriteFile(conf, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConf(
+		`Webd.Root "`+root+`"`,
+		`Webd.Listen 127.0.0.1:19299`,
+		`Webd.User rl admin oldpass`,
+		`Webd.Guest rl`,
+		`Webd.MaxSpeed 1M`,
+		`Webd.MaxConnSpeed 100K`,
+	)
+	cfg := &Config{Guest: PermR | PermL, Bans: map[string]int64{}, Path: conf}
+	if err := loadConfigFile(cfg, conf); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { configureDebug(false, "") })
+	srv := newServer(cfg)
+
+	req := func(method, target, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		if strings.HasPrefix(target, "/api/login") {
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	// Initial state: admin can log in and list directories, guest can list too.
+	w := req("POST", "/api/login", "user=admin&pass=oldpass")
+	if w.Code != 200 {
+		t.Fatalf("initial login: %d %s", w.Code, w.Body)
+	}
+	var cookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "u" {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("login did not set session cookie")
+	}
+	withCookie := func(method, target, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	if w := withCookie("GET", "/api/list?path=/sub/", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"perms":"rl"`) {
+		t.Fatalf("initial admin list: %d %s", w.Code, w.Body)
+	}
+
+	// Change hot fields and add restart-only changes. Restart-only settings must
+	// stay at their running values.
+	writeConf(
+		`Webd.Root "`+other+`"`,
+		`Webd.Listen 127.0.0.1:19298`,
+		`Webd.Hide`,
+		`Webd.User rlu bob bobpass`,
+		`Webd.Guest r`,
+		`Webd.MaxSpeed 2M`,
+		`Webd.MaxConnSpeed 0`,
+		`Webd.AllowRootUpload`,
+		`Webd.Host files.example.com`,
+		`Webd.Browser "C:/tools/ff.exe"`,
+		`Webd.Debug`,
+	)
+	rep, err := srv.ReloadConfig()
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if rep.Users != 1 || rep.Guest != PermR || rep.MaxSpeed != 2<<20 || rep.MaxConnSpeed != 0 ||
+		!rep.Debug || rep.Browser != `C:/tools/ff.exe` || !rep.AllowRootUpload || rep.HostCount != 1 {
+		t.Fatalf("reload report: %+v", rep)
+	}
+	if len(rep.RestartOnly) != 3 {
+		t.Fatalf("restart-only changes = %v, want Root/Listen/Hide", rep.RestartOnly)
+	}
+	if srv.cfg.Root != root || srv.root != root || len(srv.cfg.Listen) != 1 || srv.cfg.Listen[0] != "127.0.0.1:19299" || srv.cfg.Hide {
+		t.Fatalf("restart-only config changed: root=%q listen=%v hide=%v", srv.cfg.Root, srv.cfg.Listen, srv.cfg.Hide)
+	}
+	if got := srv.global.rate.Load(); got != 2<<20 {
+		t.Fatalf("global rate not reloaded: %d", got)
+	}
+	lc := srv.liveCfg()
+	if lc.guest != PermR || len(lc.users) != 1 || lc.users[0].Name != "bob" || lc.maxConnSpeed != 0 ||
+		!lc.allowRootUpload || lc.browser != `C:/tools/ff.exe` || !lc.debug || len(lc.hosts) != 1 || lc.hosts[0] != "files.example.com" {
+		t.Fatalf("live config: %+v", lc)
+	}
+	if !debugEnabled() {
+		t.Fatal("debug logging should be enabled after reload")
+	}
+	if _, err := os.Stat(filepath.Join(work, "webd.log")); err != nil {
+		t.Fatalf("webd.log not created: %v", err)
+	}
+
+	// Password change invalidates the old admin session; guest now only has r.
+	if w := withCookie("GET", "/api/list?path=/sub/", ""); w.Code != 403 || !strings.Contains(w.Body.String(), `"perms":"r"`) {
+		t.Fatalf("old session after reload: %d %s", w.Code, w.Body)
+	}
+	if w := req("GET", "/api/list?path=/sub/", ""); w.Code != 403 || !strings.Contains(w.Body.String(), `"perms":"r"`) {
+		t.Fatalf("guest list after reload: %d %s", w.Code, w.Body)
+	}
+	if w := req("GET", "/sub/a.txt", ""); w.Code != 200 || w.Body.String() != "hello" {
+		t.Fatalf("guest download after reload: %d %q", w.Code, w.Body)
+	}
+	// Bob (new user, rlu) can list and upload; root upload is now allowed.
+	r := httptest.NewRequest("GET", "/api/list?path=/sub/", nil)
+	r.SetBasicAuth("bob", "bobpass")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"perms":"rlu"`) {
+		t.Fatalf("bob list: %d %s", w.Code, w.Body)
+	}
+	r = httptest.NewRequest("PUT", "/new.txt", strings.NewReader("root-upload"))
+	r.SetBasicAuth("bob", "bobpass")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("root upload after enabling AllowRootUpload: %d %s", w.Code, w.Body)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "new.txt")); err != nil || string(b) != "root-upload" {
+		t.Fatalf("upload should go to original root: %q %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(other, "new.txt")); err == nil {
+		t.Fatal("upload went to the new root; restart-only Root must be ignored")
+	}
+	// Trusted Host now accepts browser writes from files.example.com, still denies others.
+	r = httptest.NewRequest("PUT", "/sub/b.txt", strings.NewReader("x"))
+	r.SetBasicAuth("bob", "bobpass")
+	r.Host = "files.example.com"
+	r.Header.Set("Origin", "http://files.example.com")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("trusted Host write after reload: %d %s", w.Code, w.Body)
+	}
+	r = httptest.NewRequest("PUT", "/sub/c.txt", strings.NewReader("x"))
+	r.SetBasicAuth("bob", "bobpass")
+	r.Host = "evil.example.com"
+	r.Header.Set("Origin", "http://evil.example.com")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatalf("untrusted Host write should be rejected: %d %s", w.Code, w.Body)
+	}
+
+	// Turning Debug off and restoring guest rl takes effect on the next reload.
+	writeConf(
+		`Webd.Root "`+other+`"`,
+		`Webd.User rlu bob bobpass`,
+		`Webd.Guest rl`,
+		`Webd.MaxSpeed 0`,
+	)
+	rep, err = srv.ReloadConfig()
+	if err != nil {
+		t.Fatalf("second reload: %v", err)
+	}
+	if rep.Guest != PermR|PermL || rep.MaxSpeed != 0 || rep.Debug {
+		t.Fatalf("second reload report: %+v", rep)
+	}
+	if debugEnabled() {
+		t.Fatal("debug logging should be disabled after reload")
+	}
+	if got := srv.global.rate.Load(); got != 0 {
+		t.Fatalf("global rate should be 0, got %d", got)
+	}
+	// Bob's session stays valid because only the password changes invalidate it.
+	if w := req("GET", "/sub/a.txt", ""); w.Code != 200 {
+		t.Fatalf("guest download after second reload: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestReloadKeepsCLIOverridesAndRejectsMissingFile(t *testing.T) {
+	work := t.TempDir()
+	root := filepath.Join(work, "root")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(work, "webd.conf")
+	content := "Webd.Root \"" + root + "\"\nWebd.Listen 9212\nWebd.User rl file p\nWebd.Guest rl\nWebd.MaxSpeed 1M\n"
+	if err := os.WriteFile(conf, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		Root:   root,
+		Path:   conf,
+		Guest:  PermR,
+		Listen: []string{"9212"},
+		Users:  []User{{Name: "file", Pass: "p", Perms: PermR | PermL}},
+		cli: cliOverrides{
+			guestSet: true, guest: PermR,
+			users:        []User{{Name: "cli", Pass: "q", Perms: PermR | PermL | PermU}},
+			hosts:        []string{"cli.example.com"},
+			allowRootSet: true, allowRootUpload: false,
+		},
+		Bans: map[string]int64{},
+	}
+	srv := newServer(cfg)
+	rep, err := srv.ReloadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := srv.liveCfg()
+	if lc.guest != PermR {
+		t.Fatalf("CLI guest override lost: %s", lc.guest)
+	}
+	if len(lc.users) != 2 || lc.users[0].Name != "file" || lc.users[1].Name != "cli" {
+		t.Fatalf("users after reload: %+v", lc.users)
+	}
+	if len(lc.hosts) != 1 || lc.hosts[0] != "cli.example.com" {
+		t.Fatalf("CLI host override lost: %v", lc.hosts)
+	}
+	if lc.allowRootUpload {
+		t.Fatal("CLI AllowRootUpload=false override lost")
+	}
+	if rep.MaxSpeed != 1<<20 {
+		t.Fatalf("file MaxSpeed should still apply: %d", rep.MaxSpeed)
+	}
+	if len(rep.RestartOnly) != 0 {
+		t.Fatalf("restart-only changes: %v", rep.RestartOnly)
+	}
+	// Missing config file returns an error and leaves the live config intact.
+	if err := os.Remove(conf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.ReloadConfig(); err == nil {
+		t.Fatal("reload of missing config file should fail")
+	}
+	lc2 := srv.liveCfg()
+	if lc2.guest != lc.guest || len(lc2.users) != len(lc.users) || lc2.maxSpeed != lc.maxSpeed {
+		t.Fatalf("failed reload modified live config: %+v", lc2)
+	}
+}
+
 func TestNoRootUpload(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
@@ -1495,6 +1782,25 @@ func TestNoRootUpload(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(root, "note.txt")); string(b) != "new" {
 		t.Fatalf("editor save content: %q", b)
+	}
+	// ?enc= must not bypass the root restriction for new or non-text files
+	if w := do("PUT", "/new.txt?enc=utf-8", "data"); w.Code != 400 {
+		t.Fatalf("root editor create should be rejected: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(filepath.Join(root, "new.txt")); err == nil {
+		t.Fatal("root editor create should not write a file")
+	}
+	if w := do("PUT", "/x.bin?enc=utf-8", "data"); w.Code != 400 {
+		t.Fatalf("root binary upload with enc should be rejected: %d %s", w.Code, w.Body)
+	}
+	if err := os.WriteFile(filepath.Join(root, "blob.bin"), []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if w := do("PUT", "/blob.bin?enc=utf-8&overwrite", "new"); w.Code != 400 {
+		t.Fatalf("root non-text editor save should be rejected: %d %s", w.Code, w.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "blob.bin")); string(b) != "old" {
+		t.Fatalf("non-text root file changed: %q", b)
 	}
 	// root uploads are blocked by default; they only work when explicitly allowed
 	cfgOn := &Config{Root: root, Guest: PermR | PermL, AllowRootUpload: true,

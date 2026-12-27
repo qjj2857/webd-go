@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
@@ -144,6 +145,9 @@ type Server struct {
 	rootReal string
 	global   *pace
 	stats    *tracker
+	live     atomic.Pointer[liveConfig]
+	confMu   sync.Mutex // serializes config file read/rewrite (reload vs save bans)
+	search   *searchIndex
 	mu       sync.Mutex
 	sessions map[string]session
 	bans     map[string]time.Time
@@ -162,10 +166,12 @@ func newServer(cfg *Config) *Server {
 		fails:    map[string]failRec{},
 		bfail:    map[string]failRec{},
 	}
+	s.live.Store(liveConfigFrom(cfg))
 	s.rootReal = cfg.Root
 	if rp, err := filepath.EvalSymlinks(cfg.Root); err == nil {
 		s.rootReal = rp
 	}
+	s.search = newSearchIndex(s)
 	for ip, until := range cfg.Bans {
 		if time.Now().Unix() < until {
 			s.bans[ip] = time.Unix(until, 0)
@@ -282,6 +288,8 @@ func (s *Server) saveBansLocked() {
 	if s.cfg.Path == "" {
 		return
 	}
+	s.confMu.Lock()
+	defer s.confMu.Unlock()
 	data, err := os.ReadFile(s.cfg.Path)
 	if err != nil {
 		// Never create a config file that did not exist; keep the ban in memory only.
@@ -315,7 +323,7 @@ func (s *Server) saveBansLocked() {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if debugLog != nil {
+	if debugEnabled() {
 		lw := &logWriter{ResponseWriter: w}
 		w = lw
 		start := time.Now()
@@ -343,7 +351,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 403, "too many failed login attempts, IP banned for 1 hour")
 		return
 	}
-	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && !sameOrigin(r, s.cfg.Hosts) {
+	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && !sameOrigin(r, s.liveCfg().hosts) {
 		dlog("reject cross-origin %s %s from %s", r.Method, r.URL.RequestURI(), r.Header.Get("Origin"))
 		httpErr(w, 403, "cross-origin request denied")
 		return
@@ -363,6 +371,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/exists":
 		s.handleExists(w, r)
+		return
+	case "/api/search":
+		s.handleSearch(w, r)
+		return
+	case "/api/search/status":
+		s.handleSearchStatus(w, r)
 		return
 	case "/api/me":
 		perm, user, logged, _ := s.auth(r)
@@ -507,8 +521,9 @@ func passEqual(a, b string) bool {
 //   - When no Webd.User is configured, any Authorization header is ignored and
 //     the request falls through to guest permissions.
 func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
-	if name, pass, ok := r.BasicAuth(); ok && len(s.cfg.Users) > 0 {
-		for _, u := range s.cfg.Users {
+	lc := s.liveCfg()
+	if name, pass, ok := r.BasicAuth(); ok && len(lc.users) > 0 {
+		for _, u := range lc.users {
 			if u.Name == name && passEqual(u.Pass, pass) {
 				s.clearFail(clientIP(r))
 				return u.Perms, name, true, false
@@ -535,7 +550,7 @@ func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
 	// Anonymous visitors get exactly the configured Webd.Guest permissions,
 	// whether or not Webd.User entries exist. This branch never records a
 	// failure: anonymous wget/curl downloads are not failed logins.
-	return s.cfg.Guest, "", false, false
+	return lc.guest, "", false, false
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -897,8 +912,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("ETag", fmt.Sprintf("\"%x-%x\"", st.ModTime().UnixNano(), st.Size()))
 	var rw http.ResponseWriter = w
-	if r.Method != http.MethodHead && (s.cfg.MaxSpeed > 0 || s.cfg.MaxConnSpeed > 0) {
-		lw := newLimitWriter(w, newPace(s.cfg.MaxConnSpeed), s.global)
+	if r.Method != http.MethodHead {
+		lw := newLimitWriter(w, s.maxConnRate, s.global)
 		rw = &limitResponseWriter{ResponseWriter: w, w: lw}
 	}
 	if r.Method != http.MethodHead {
@@ -936,10 +951,7 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full st
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Encoding", enc)
 	w.Header().Set("Cache-Control", "no-store")
-	var out io.Writer = w
-	if s.cfg.MaxSpeed > 0 || s.cfg.MaxConnSpeed > 0 {
-		out = newLimitWriter(w, newPace(s.cfg.MaxConnSpeed), s.global)
-	}
+	out := newLimitWriter(w, s.maxConnRate, s.global)
 	_, _ = out.Write([]byte(text))
 }
 
@@ -1028,11 +1040,17 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		encName = r.URL.Query().Get("enc")
 	}
 	editorSave := encName != ""
+	targetExists := false
+	if _, err := os.Lstat(full); err == nil {
+		targetExists = true
+	}
 	// Uploads directly into the share root are refused unless explicitly
 	// allowed. This catches curl with hash-route URLs
 	// (http://host:9212/#/dir/ silently becomes PUT /file). Editor saves
-	// (PUT ?enc=) are exempt so editing root-level text files keeps working.
-	if !s.cfg.AllowRootUpload && !strings.Contains(rel, "/") && !editorSave {
+	// (PUT ?enc=) of an existing root-level text file are exempt so editing
+	// them keeps working; they cannot be used to create arbitrary root files.
+	rootEditorSave := editorSave && targetExists && isTextExt(rel)
+	if !s.liveCfg().allowRootUpload && !strings.Contains(rel, "/") && !rootEditorSave {
 		dlog("reject upload to root %s ip=%s (AllowRootUpload=false)", rel, clientIP(r))
 		httpErr(w, 400, "upload to root directory is disabled")
 		return
@@ -1047,12 +1065,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 409, "target is a directory")
 		return
 	}
-	targetExists := false
-	if _, err := os.Lstat(full); err == nil {
-		targetExists = true
-	}
 	offset := raOffOffset(r)
-	if offset > 0 && targetExists {
+	if offset > 0 {
+		if !targetExists {
+			httpErr(w, 400, "bad resume offset")
+			return
+		}
 		if st, err := os.Stat(full); err != nil || offset > st.Size() {
 			httpErr(w, 400, "bad resume offset")
 			return
@@ -1169,6 +1187,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if st, err := os.Stat(full); err == nil {
 		dlog("upload %s size=%d offset=%d enc=%q overwrite=%v ip=%s", rel, st.Size(), offset, r.URL.Query().Get("enc"), targetExists, clientIP(r))
 	}
+	s.searchChanged(rel)
 	w.WriteHeader(200)
 }
 
@@ -1245,12 +1264,8 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	id := s.stats.begin(clientIP(r), user, name, 0)
 	defer s.stats.end(id)
-	var rw http.ResponseWriter = w
-	if s.cfg.MaxSpeed > 0 || s.cfg.MaxConnSpeed > 0 {
-		lw := newLimitWriter(w, newPace(s.cfg.MaxConnSpeed), s.global)
-		rw = &limitResponseWriter{ResponseWriter: w, w: lw}
-	}
-	w = &dlWriter{ResponseWriter: rw, t: s.stats, id: id}
+	lw := newLimitWriter(w, s.maxConnRate, s.global)
+	w = &dlWriter{ResponseWriter: &limitResponseWriter{ResponseWriter: w, w: lw}, t: s.stats, id: id}
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 
@@ -1398,6 +1413,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dlog("mkdir %s ip=%s", rel, clientIP(r))
+		s.searchChanged(rel)
 		w.WriteHeader(200)
 
 	case q.Has("rename"):
@@ -1465,6 +1481,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dlog("rename %s -> %s ip=%s", rel, drel, clientIP(r))
+		s.searchChanged(rel, drel)
 		w.WriteHeader(200)
 
 	case q.Has("delete"):
@@ -1479,6 +1496,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dlog("delete %s -> %s ip=%s", rel, trashRel, clientIP(r))
+		s.searchChanged(rel)
 		writeJSON(w, 200, map[string]string{"trashed": trashRel})
 	}
 }
@@ -1508,7 +1526,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := clientIP(r)
 	user, pass := r.PostFormValue("user"), r.PostFormValue("pass")
-	for _, u := range s.cfg.Users {
+	for _, u := range s.liveCfg().users {
 		if u.Name == user && passEqual(u.Pass, pass) {
 			s.clearFail(ip)
 			tok, err := randomToken()

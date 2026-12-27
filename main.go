@@ -41,6 +41,7 @@ func main() {
 	}()
 
 	srv := newServer(cfg)
+	srv.search.start()
 	go srv.stats.run()
 	var srvs []*http.Server
 	for _, spec := range cfg.Listen {
@@ -61,6 +62,9 @@ func main() {
 
 	stop := func() {
 		dlog("shutting down")
+		if srv.search != nil {
+			srv.search.stop()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		for _, hs := range srvs {

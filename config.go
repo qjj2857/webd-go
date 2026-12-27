@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -100,6 +102,25 @@ type Config struct {
 	// name) on which browser write requests are accepted, in addition to IP
 	// literals, localhost and this machine's hostname.
 	Hosts []string
+	// cli records command-line overrides so a live config reload keeps the
+	// values given on the command line (e.g. -u / -g / -l) instead of silently
+	// dropping them when re-reading the config file.
+	cli cliOverrides
+}
+
+// cliOverrides holds only the command-line flags that were actually provided.
+type cliOverrides struct {
+	rootSet, listenSet, hide, debug bool
+	root                            string
+	listens                         []string
+	browserSet                      bool
+	browser                         string
+	guestSet                        bool
+	guest                           Perm
+	allowRootSet                    bool
+	allowRootUpload                 bool
+	users                           []User
+	hosts                           []string
 }
 
 // parseSize parses sizes like "2M", "200KB", "1.5G"; an optional trailing B is accepted.
@@ -157,7 +178,11 @@ func loadConfigFile(cfg *Config, path string) error {
 		return err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return loadConfigReader(cfg, f)
+}
+
+func loadConfigReader(cfg *Config, rd io.Reader) error {
+	sc := bufio.NewScanner(rd)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -290,11 +315,14 @@ func loadConfig() (*Config, error) {
 			}
 		}
 	}
+	var ov cliOverrides
 	if len(cfg.Listen) == 0 {
 		cfg.Listen = []string{"9212"}
 	}
 	if len(listens) > 0 {
-		cfg.Listen = listens
+		cfg.Listen = append([]string(nil), listens...)
+		ov.listenSet = true
+		ov.listens = append([]string(nil), listens...)
 	}
 	if cfg.Root == "" {
 		// Default share root is the "web" subdirectory next to the working directory.
@@ -305,38 +333,54 @@ func loadConfig() (*Config, error) {
 	}
 	if root != "" {
 		cfg.Root = root
+		ov.rootSet = true
+		ov.root = root
 	}
 	if guest != "" {
 		cfg.Guest = parsePerm(guest)
+		ov.guestSet = true
+		ov.guest = cfg.Guest
 	}
 	if hide {
 		cfg.Hide = true
+		ov.hide = true
 	}
 	if debug {
 		cfg.Debug = true
+		ov.debug = true
 	}
 	if allowRootUpload {
 		cfg.AllowRootUpload = true
+		ov.allowRootSet = true
+		ov.allowRootUpload = true
 	}
 	if noRootUpload {
 		cfg.AllowRootUpload = false
+		ov.allowRootSet = true
+		ov.allowRootUpload = false
 	}
 	if browser != "" {
 		cfg.Browser = browser
+		ov.browserSet = true
+		ov.browser = browser
 	}
 	for _, u := range users {
 		parts := strings.SplitN(u, ":", 3)
 		if len(parts) == 3 {
-			cfg.Users = append(cfg.Users, User{Name: parts[1], Pass: parts[2], Perms: parsePerm(parts[0])})
+			u := User{Name: parts[1], Pass: parts[2], Perms: parsePerm(parts[0])}
+			cfg.Users = append(cfg.Users, u)
+			ov.users = append(ov.users, u)
 		}
 	}
 	for _, h := range hosts {
 		for _, name := range strings.Split(h, ",") {
 			if name = strings.TrimSpace(name); name != "" {
 				cfg.Hosts = append(cfg.Hosts, name)
+				ov.hosts = append(ov.hosts, name)
 			}
 		}
 	}
+	cfg.cli = ov
 	if cfg.Path == "" {
 		cfg.Path = "webd.conf"
 	}
@@ -348,6 +392,53 @@ func loadConfig() (*Config, error) {
 	cfg.Root = abs
 	if st, err := os.Stat(cfg.Root); err != nil || !st.IsDir() {
 		return nil, errors.New("root directory does not exist: " + cfg.Root)
+	}
+	return cfg, nil
+}
+
+// loadConfigForReload re-reads the config file for a live reload. It applies
+// the startup defaults and command-line overrides exactly like loadConfig, but
+// does not create directories or require the root directory to exist because
+// restart-only settings are ignored by the reload anyway.
+func loadConfigForReload(data []byte, ov cliOverrides) (*Config, error) {
+	cfg := &Config{
+		Guest: PermR | PermL,
+		Bans:  map[string]int64{},
+	}
+	if err := loadConfigReader(cfg, bytes.NewReader(data)); err != nil {
+		return nil, err
+	}
+	if len(cfg.Listen) == 0 {
+		cfg.Listen = []string{"9212"}
+	}
+	if cfg.Root == "" {
+		cfg.Root = "web"
+	}
+	if ov.listenSet {
+		cfg.Listen = append([]string(nil), ov.listens...)
+	}
+	if ov.rootSet {
+		cfg.Root = ov.root
+	}
+	if ov.guestSet {
+		cfg.Guest = ov.guest
+	}
+	if ov.hide {
+		cfg.Hide = true
+	}
+	if ov.debug {
+		cfg.Debug = true
+	}
+	if ov.allowRootSet {
+		cfg.AllowRootUpload = ov.allowRootUpload
+	}
+	if ov.browserSet {
+		cfg.Browser = ov.browser
+	}
+	cfg.Users = append(cfg.Users, ov.users...)
+	cfg.Hosts = append(cfg.Hosts, ov.hosts...)
+	if abs, err := filepath.Abs(cfg.Root); err == nil {
+		cfg.Root = abs
 	}
 	return cfg, nil
 }
