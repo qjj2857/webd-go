@@ -1368,6 +1368,46 @@ func TestOverwriteGuard(t *testing.T) {
 	}
 }
 
+func TestExistsAPI(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "a.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Root: root, Guest: PermR | PermL,
+		Users: []User{{Name: "admin", Pass: "pass", Perms: PermR | PermL | PermU | PermM}}}
+	srv := newServer(cfg)
+	do := func(method, target string, auth bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		if auth {
+			req.SetBasicAuth("admin", "pass")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	if w := do("GET", "/api/exists?path=%2Fsub%2Fa.txt", false); w.Code != 403 {
+		t.Fatalf("guest exists probe should be 403: %d %s", w.Code, w.Body)
+	}
+	if w := do("GET", "/api/exists?path=%2Fsub%2Fa.txt", true); w.Code != 200 || !strings.Contains(w.Body.String(), `"exists":true`) || !strings.Contains(w.Body.String(), `"dir":false`) {
+		t.Fatalf("existing file probe: %d %s", w.Code, w.Body)
+	}
+	if w := do("GET", "/api/exists?path=%2Fsub", true); w.Code != 200 || !strings.Contains(w.Body.String(), `"exists":true`) || !strings.Contains(w.Body.String(), `"dir":true`) {
+		t.Fatalf("existing dir probe: %d %s", w.Code, w.Body)
+	}
+	if w := do("GET", "/api/exists?path=%2Fsub%2Fmissing.txt", true); w.Code != 200 || !strings.Contains(w.Body.String(), `"exists":false`) {
+		t.Fatalf("missing file probe: %d %s", w.Code, w.Body)
+	}
+	if w := do("GET", "/api/exists?path=%2F..%2Fevil", true); w.Code != 400 {
+		t.Fatalf("traversal probe: %d %s", w.Code, w.Body)
+	}
+	if w := do("POST", "/api/exists?path=%2Fsub", true); w.Code != 405 {
+		t.Fatalf("POST exists probe: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestNoRootUpload(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {

@@ -1078,6 +1078,15 @@ async function ensureDirs(relPath, created) {
     await fetch('/' + encodePath(segsOfPath(cur)) + '?mkdir', {method:'POST'}).catch(()=>{});
   }
 }
+async function destExists(destSegs) {
+  try {
+    const p = '/' + destSegs.join('/');
+    const r = await fetch('/api/exists?path=' + encodeURIComponent(p), {cache:'no-store'});
+    if (!r.ok) return false;
+    const j = await r.json();
+    return !!(j.exists && !j.dir);
+  } catch { return false; }
+}
 async function uploadMany(files) {
   if (!files.length) return;
   if (!hasPerm('u')) { toast('没有上传权限', 'err'); return; }
@@ -1098,17 +1107,30 @@ async function uploadMany(files) {
       if (it.rel.includes('/')) await ensureDirs(it.rel, created);
       const destSegs = segsOfPath(state.path).concat(it.rel.split('/'));
       const destUrl = '/' + encodePath(destSegs);
-      try {
-        await xhrPut(destUrl, it.file, it);
-      } catch (e) {
-        if (e.code !== 'exists') throw e;
+      let needOverwrite = false;
+      if (await destExists(destSegs)) {
         let act = overwriteAll ? 'all' : await overwriteDialog(it.rel);
         if (act === 'all') overwriteAll = true;
         if (act === 'skip') {
           skipped = true; it.state = 'skip'; upPaint(it);
         } else {
-          it.state = 'up'; it.pct = 0; upPaint(it);
-          await xhrPut(destUrl + '?overwrite', it.file, it);
+          needOverwrite = true;
+        }
+      }
+      if (!skipped) {
+        try {
+          await xhrPut(destUrl + (needOverwrite ? '?overwrite' : ''), it.file, it);
+        } catch (e) {
+          if (e.code !== 'exists') throw e;
+          // Fallback when the file appeared after the pre-check.
+          let act = overwriteAll ? 'all' : await overwriteDialog(it.rel);
+          if (act === 'all') overwriteAll = true;
+          if (act === 'skip') {
+            skipped = true; it.state = 'skip'; upPaint(it);
+          } else {
+            it.state = 'up'; it.pct = 0; upPaint(it);
+            await xhrPut(destUrl + '?overwrite', it.file, it);
+          }
         }
       }
       if (!skipped) { it.state = 'ok'; upPaint(it); okCount++; }

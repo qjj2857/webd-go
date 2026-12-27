@@ -361,6 +361,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/list":
 		s.handleList(w, r)
 		return
+	case "/api/exists":
+		s.handleExists(w, r)
+		return
 	case "/api/me":
 		perm, user, logged, _ := s.auth(r)
 		writeJSON(w, 200, map[string]any{"perms": perm.String(), "user": user, "logged": logged})
@@ -797,6 +800,41 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"path": outPath, "perms": perm.String(), "user": user, "logged": logged, "entries": entries,
 	})
+}
+
+// handleExists reports whether a path exists (and whether it is a directory)
+// so the web UI can ask for overwrite consent before streaming a large upload.
+// The upload handler still enforces the overwrite rule on the actual PUT.
+func (s *Server) handleExists(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		httpErr(w, 405, "method not allowed")
+		return
+	}
+	perm, _, _, _ := s.auth(r)
+	if !perm.Has(PermU) {
+		httpErr(w, 403, "no upload permission")
+		return
+	}
+	qp := r.URL.Query().Get("path")
+	rel, full, code := s.resolve(qp, perm)
+	if code != 0 {
+		httpPathErr(w, code)
+		return
+	}
+	if rel == "" {
+		httpErr(w, 400, "bad path")
+		return
+	}
+	out := map[string]any{"exists": false, "dir": false}
+	if st, err := os.Lstat(full); err == nil {
+		out["exists"] = true
+		if st.IsDir() {
+			out["dir"] = true
+		} else if st2, err2 := os.Stat(full); err2 == nil && st2.IsDir() {
+			out["dir"] = true
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
