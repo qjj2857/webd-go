@@ -17,7 +17,11 @@ const (
 	wsOverlapped  = 0x00000000
 	wsCaption     = 0x00C00000
 	wsSysMenu     = 0x00080000
+	wsThickFrame  = 0x00040000
+	wsMaximizeBox = 0x00010000
 	wsMinimizeBox = 0x00020000
+	wsVScroll     = 0x00200000
+	wsHScroll     = 0x00100000
 	wsVisible     = 0x10000000
 
 	swHide       = 0
@@ -31,7 +35,10 @@ const (
 	wmSetCursor   = 0x0020
 	wmCommand     = 0x0111
 	wmTimer       = 0x0113
+	wmHScroll     = 0x0114
+	wmVScroll     = 0x0115
 	wmMouseMove   = 0x0200
+	wmMouseWheel  = 0x020A
 	wmLButtonDown = 0x0201
 	wmLButtonUp   = 0x0202
 	wmLButtonDbl  = 0x0203
@@ -61,6 +68,27 @@ const (
 	dtEndEllipsis = 0x8000
 
 	nullPen = 8
+
+	sbHorz = 0
+	sbVert = 1
+
+	smCxVScroll = 2
+	smCyHScroll = 3
+
+	sifRange    = 0x0001
+	sifPage     = 0x0002
+	sifPos      = 0x0004
+	sifTrackPos = 0x0010
+
+	sbLineUp     = 0
+	sbLineDown   = 1
+	sbPageUp     = 2
+	sbPageDown   = 3
+	sbThumbPos   = 4
+	sbThumbTrack = 5
+	sbTop        = 6
+	sbBottom     = 7
+	sbEndScroll  = 8
 
 	idOpen   = 101
 	idFolder = 102
@@ -140,6 +168,21 @@ type trackMouseEvent struct {
 	DwHoverTime uint32
 }
 
+type scrollInfo struct {
+	CbSize    uint32
+	FMask     uint32
+	NMin      int32
+	NMax      int32
+	NPage     uint32
+	NPos      int32
+	NTrackPos int32
+}
+
+type scrollCfg struct {
+	valid               bool
+	min, max, page, pos int32
+}
+
 type triVertex struct {
 	X, Y                int32
 	Red, Green, Blue, A uint16
@@ -166,111 +209,125 @@ type notifyIconData struct {
 }
 
 var (
-	user32          = syscall.NewLazyDLL("user32.dll")
-	shell32         = syscall.NewLazyDLL("shell32.dll")
-	kernel32        = syscall.NewLazyDLL("kernel32.dll")
-	gdi32           = syscall.NewLazyDLL("gdi32.dll")
-	msimg32         = syscall.NewLazyDLL("msimg32.dll")
-	procRegister    = user32.NewProc("RegisterClassExW")
-	procCreateWin   = user32.NewProc("CreateWindowExW")
-	procDefProc     = user32.NewProc("DefWindowProcW")
-	procShowWin     = user32.NewProc("ShowWindow")
-	procIsIconic    = user32.NewProc("IsIconic")
-	procUpdateWin   = user32.NewProc("UpdateWindow")
-	procGetMsg      = user32.NewProc("GetMessageW")
-	procTranslate   = user32.NewProc("TranslateMessage")
-	procDispatch    = user32.NewProc("DispatchMessageW")
-	procPostQuit    = user32.NewProc("PostQuitMessage")
-	procDestroyWin  = user32.NewProc("DestroyWindow")
-	procLoadIcon    = user32.NewProc("LoadIconW")
-	procLoadImage   = user32.NewProc("LoadImageW")
-	procLoadCursor  = user32.NewProc("LoadCursorW")
-	procSetCursor   = user32.NewProc("SetCursor")
-	procSetFgWin    = user32.NewProc("SetForegroundWindow")
-	procPostMsg     = user32.NewProc("PostMessageW")
-	procCreateMenu  = user32.NewProc("CreatePopupMenu")
-	procAppendMenu  = user32.NewProc("AppendMenuW")
-	procTrackMenu   = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu = user32.NewProc("DestroyMenu")
-	procGetCursor   = user32.NewProc("GetCursorPos")
-	procShellExec   = shell32.NewProc("ShellExecuteW")
-	procNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
-	procModule      = kernel32.NewProc("GetModuleHandleW")
-	procBeginPaint  = user32.NewProc("BeginPaint")
-	procEndPaint    = user32.NewProc("EndPaint")
-	procInvalidate  = user32.NewProc("InvalidateRect")
-	procFillRect    = user32.NewProc("FillRect")
-	procDrawText    = user32.NewProc("DrawTextW")
-	procDrawIconEx  = user32.NewProc("DrawIconEx")
-	procTrackMouse  = user32.NewProc("TrackMouseEvent")
-	procSetTimer    = user32.NewProc("SetTimer")
-	procKillTimer   = user32.NewProc("KillTimer")
-	procOpenClip    = user32.NewProc("OpenClipboard")
-	procEmptyClip   = user32.NewProc("EmptyClipboard")
-	procSetClipData = user32.NewProc("SetClipboardData")
-	procCloseClip   = user32.NewProc("CloseClipboard")
-	procDpiForSys   = user32.NewProc("GetDpiForSystem")
-	procSetDpiAware = user32.NewProc("SetProcessDPIAware")
-	procAdjustRect  = user32.NewProc("AdjustWindowRectEx")
-	procSysParams   = user32.NewProc("SystemParametersInfoW")
-	procSolidBrush  = gdi32.NewProc("CreateSolidBrush")
-	procCreatePen   = gdi32.NewProc("CreatePen")
-	procCreateFont  = gdi32.NewProc("CreateFontW")
-	procSelectObj   = gdi32.NewProc("SelectObject")
-	procDeleteObj   = gdi32.NewProc("DeleteObject")
-	procRoundRect   = gdi32.NewProc("RoundRect")
-	procEllipse     = gdi32.NewProc("Ellipse")
-	procSetBkMode   = gdi32.NewProc("SetBkMode")
-	procSetTextCol  = gdi32.NewProc("SetTextColor")
-	procCreateDC    = gdi32.NewProc("CreateCompatibleDC")
-	procCreateBmp   = gdi32.NewProc("CreateCompatibleBitmap")
-	procDeleteDC    = gdi32.NewProc("DeleteDC")
-	procBitBlt      = gdi32.NewProc("BitBlt")
-	procStockObj    = gdi32.NewProc("GetStockObject")
-	procRoundRgn    = gdi32.NewProc("CreateRoundRectRgn")
-	procSelectClip  = gdi32.NewProc("SelectClipRgn")
-	procTextExtent  = gdi32.NewProc("GetTextExtentPoint32W")
-	procGradient    = msimg32.NewProc("GradientFill")
-	procGlobalAlloc = kernel32.NewProc("GlobalAlloc")
-	procGlobalLock  = kernel32.NewProc("GlobalLock")
-	procGlobalUnlk  = kernel32.NewProc("GlobalUnlock")
-	procMoveMemory  = kernel32.NewProc("RtlMoveMemory")
-	procEnumWin     = user32.NewProc("EnumWindows")
-	procIsVisWin    = user32.NewProc("IsWindowVisible")
-	procWinPid      = user32.NewProc("GetWindowThreadProcessId")
-	procOpenProc    = kernel32.NewProc("OpenProcess")
-	procQueryExe    = kernel32.NewProc("QueryFullProcessImageNameW")
-	procCloseH      = kernel32.NewProc("CloseHandle")
-	procGetFgWin    = user32.NewProc("GetForegroundWindow")
-	procGetCurTid   = kernel32.NewProc("GetCurrentThreadId")
-	procAttachInput = user32.NewProc("AttachThreadInput")
-	procBringTop    = user32.NewProc("BringWindowToTop")
-	procSetFocus    = user32.NewProc("SetFocus")
-	procPolyline    = gdi32.NewProc("Polyline")
-	procPolygon     = gdi32.NewProc("Polygon")
-	procMessageBox  = user32.NewProc("MessageBoxW")
+	user32            = syscall.NewLazyDLL("user32.dll")
+	shell32           = syscall.NewLazyDLL("shell32.dll")
+	kernel32          = syscall.NewLazyDLL("kernel32.dll")
+	gdi32             = syscall.NewLazyDLL("gdi32.dll")
+	msimg32           = syscall.NewLazyDLL("msimg32.dll")
+	procRegister      = user32.NewProc("RegisterClassExW")
+	procCreateWin     = user32.NewProc("CreateWindowExW")
+	procDefProc       = user32.NewProc("DefWindowProcW")
+	procShowWin       = user32.NewProc("ShowWindow")
+	procIsIconic      = user32.NewProc("IsIconic")
+	procUpdateWin     = user32.NewProc("UpdateWindow")
+	procGetMsg        = user32.NewProc("GetMessageW")
+	procTranslate     = user32.NewProc("TranslateMessage")
+	procDispatch      = user32.NewProc("DispatchMessageW")
+	procPostQuit      = user32.NewProc("PostQuitMessage")
+	procDestroyWin    = user32.NewProc("DestroyWindow")
+	procLoadIcon      = user32.NewProc("LoadIconW")
+	procLoadImage     = user32.NewProc("LoadImageW")
+	procLoadCursor    = user32.NewProc("LoadCursorW")
+	procSetCursor     = user32.NewProc("SetCursor")
+	procSetFgWin      = user32.NewProc("SetForegroundWindow")
+	procPostMsg       = user32.NewProc("PostMessageW")
+	procCreateMenu    = user32.NewProc("CreatePopupMenu")
+	procAppendMenu    = user32.NewProc("AppendMenuW")
+	procTrackMenu     = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu   = user32.NewProc("DestroyMenu")
+	procGetCursor     = user32.NewProc("GetCursorPos")
+	procShellExec     = shell32.NewProc("ShellExecuteW")
+	procNotifyIcon    = shell32.NewProc("Shell_NotifyIconW")
+	procModule        = kernel32.NewProc("GetModuleHandleW")
+	procBeginPaint    = user32.NewProc("BeginPaint")
+	procEndPaint      = user32.NewProc("EndPaint")
+	procInvalidate    = user32.NewProc("InvalidateRect")
+	procGetClientRect = user32.NewProc("GetClientRect")
+	procSetScrollInfo = user32.NewProc("SetScrollInfo")
+	procGetScrollInfo = user32.NewProc("GetScrollInfo")
+	procShowScrollBar = user32.NewProc("ShowScrollBar")
+	procGetSysMetrics = user32.NewProc("GetSystemMetrics")
+	procFillRect      = user32.NewProc("FillRect")
+	procDrawText      = user32.NewProc("DrawTextW")
+	procDrawIconEx    = user32.NewProc("DrawIconEx")
+	procTrackMouse    = user32.NewProc("TrackMouseEvent")
+	procSetTimer      = user32.NewProc("SetTimer")
+	procKillTimer     = user32.NewProc("KillTimer")
+	procOpenClip      = user32.NewProc("OpenClipboard")
+	procEmptyClip     = user32.NewProc("EmptyClipboard")
+	procSetClipData   = user32.NewProc("SetClipboardData")
+	procCloseClip     = user32.NewProc("CloseClipboard")
+	procDpiForSys     = user32.NewProc("GetDpiForSystem")
+	procSetDpiAware   = user32.NewProc("SetProcessDPIAware")
+	procAdjustRect    = user32.NewProc("AdjustWindowRectEx")
+	procSysParams     = user32.NewProc("SystemParametersInfoW")
+	procSolidBrush    = gdi32.NewProc("CreateSolidBrush")
+	procCreatePen     = gdi32.NewProc("CreatePen")
+	procCreateFont    = gdi32.NewProc("CreateFontW")
+	procSelectObj     = gdi32.NewProc("SelectObject")
+	procDeleteObj     = gdi32.NewProc("DeleteObject")
+	procRoundRect     = gdi32.NewProc("RoundRect")
+	procEllipse       = gdi32.NewProc("Ellipse")
+	procSetBkMode     = gdi32.NewProc("SetBkMode")
+	procSetTextCol    = gdi32.NewProc("SetTextColor")
+	procCreateDC      = gdi32.NewProc("CreateCompatibleDC")
+	procCreateBmp     = gdi32.NewProc("CreateCompatibleBitmap")
+	procDeleteDC      = gdi32.NewProc("DeleteDC")
+	procBitBlt        = gdi32.NewProc("BitBlt")
+	procStockObj      = gdi32.NewProc("GetStockObject")
+	procRoundRgn      = gdi32.NewProc("CreateRoundRectRgn")
+	procSelectClip    = gdi32.NewProc("SelectClipRgn")
+	procTextExtent    = gdi32.NewProc("GetTextExtentPoint32W")
+	procGradient      = msimg32.NewProc("GradientFill")
+	procGlobalAlloc   = kernel32.NewProc("GlobalAlloc")
+	procGlobalLock    = kernel32.NewProc("GlobalLock")
+	procGlobalUnlk    = kernel32.NewProc("GlobalUnlock")
+	procMoveMemory    = kernel32.NewProc("RtlMoveMemory")
+	procEnumWin       = user32.NewProc("EnumWindows")
+	procIsVisWin      = user32.NewProc("IsWindowVisible")
+	procWinPid        = user32.NewProc("GetWindowThreadProcessId")
+	procOpenProc      = kernel32.NewProc("OpenProcess")
+	procQueryExe      = kernel32.NewProc("QueryFullProcessImageNameW")
+	procCloseH        = kernel32.NewProc("CloseHandle")
+	procGetFgWin      = user32.NewProc("GetForegroundWindow")
+	procGetCurTid     = kernel32.NewProc("GetCurrentThreadId")
+	procAttachInput   = user32.NewProc("AttachThreadInput")
+	procBringTop      = user32.NewProc("BringWindowToTop")
+	procSetFocus      = user32.NewProc("SetFocus")
+	procPolyline      = gdi32.NewProc("Polyline")
+	procPolygon       = gdi32.NewProc("Polygon")
+	procMessageBox    = user32.NewProc("MessageBoxW")
 
-	guiHWnd    uintptr
-	guiURL     string
-	guiURLs    []string
-	guiRoot    string
-	guiBrowser string
-	guiStop    func()
-	guiNid     notifyIconData
-	guiClass   = "WebdGoWindowClass"
-	guiIcon    uintptr
-	guiHand    uintptr
-	guiDpi     = 1.0
-	guiVals    [3]string
-	guiHover   int
-	guiDown    int
-	guiCopied  = -1
-	guiStats   *tracker
-	guiSrv     *Server
-	guiMsg     string
-	guiMsgErr  bool
-	guiHits    []hitItem
-	guiL       guiLayout
+	guiHWnd                      uintptr
+	guiURL                       string
+	guiURLs                      []string
+	guiRoot                      string
+	guiBrowser                   string
+	guiStop                      func()
+	guiNid                       notifyIconData
+	guiClass                     = "WebdGoWindowClass"
+	guiIcon                      uintptr
+	guiHand                      uintptr
+	guiDpi                       = 1.0
+	guiVals                      [3]string
+	guiHover                     int
+	guiDown                      int
+	guiCopied                    = -1
+	guiStats                     *tracker
+	guiSrv                       *Server
+	guiMsg                       string
+	guiMsgErr                    bool
+	guiHits                      []hitItem
+	guiL                         guiLayout
+	guiDlCount                   int
+	guiLastSnap                  statSnapshot
+	guiHasSnap                   bool
+	guiScrollX, guiScrollY       int32
+	guiMaxScrollX, guiMaxScrollY int32
+	guiWheelDelta                int
+	guiShowV, guiShowH           bool
+	guiUpdatingScroll            bool
+	guiVScrollCfg, guiHScrollCfg scrollCfg
 
 	fontTitle, fontSub, fontSubB, fontSec, fontUrl, fontBody, fontPill, fontBtn uintptr
 	fontRow, fontRowB, fontTiny                                                 uintptr
@@ -290,7 +347,7 @@ type guiLayout struct {
 	sec1, sec2, sec3, total3               rect
 	chart                                  rect
 	rows, pills                            []rect
-	connRows                               [3]rect
+	connRows                               []rect
 	labels, values                         [3]rect
 	btnOpen, btnFolder, btnReload, btnExit rect
 }
@@ -620,12 +677,18 @@ func guiBuildLayout() {
 	card3Top := card2Top + card2H + 10
 	chartH := 64
 	connTop := card3Top + 14 + 20 + 6 + chartH + 8
-	card3H := 14 + 20 + 6 + chartH + 8 + 3*22 + 2*2 + 10
+	rowCount := guiDlCount
+	if rowCount < 3 {
+		rowCount = 3
+	}
+	connH := rowCount*24 - 2
+	card3H := 14 + 20 + 6 + chartH + 8 + connH + 10
 	L.card3 = sr(28, card3Top, cardW, card3H)
 	L.sec3 = sr(44, card3Top+14, 200, 20)
 	L.total3 = sr(240, card3Top+14, cardW-32-196, 20)
 	L.chart = sr(44, card3Top+14+20+6, cardW-32, chartH)
-	for i := 0; i < 3; i++ {
+	L.connRows = make([]rect, rowCount)
+	for i := 0; i < rowCount; i++ {
 		L.connRows[i] = sr(44, connTop+i*24, cardW-32, 22)
 	}
 
@@ -649,6 +712,8 @@ func guiBuildLayout() {
 }
 
 func guiHitAt(x, y int32) int {
+	x += guiScrollX
+	y += guiScrollY
 	for _, h := range guiHits {
 		if x >= h.rc.L && x < h.rc.R && y >= h.rc.T && y < h.rc.B {
 			return h.id
@@ -658,7 +723,206 @@ func guiHitAt(x, y int32) int {
 }
 
 func guiInvalidate() {
-	procInvalidate.Call(guiHWnd, 0, 0)
+	if guiHWnd != 0 {
+		procInvalidate.Call(guiHWnd, 0, 0)
+	}
+}
+
+func guiClientSize() (int32, int32) {
+	if guiHWnd == 0 {
+		return 0, 0
+	}
+	var rc rect
+	procGetClientRect.Call(guiHWnd, uintptr(unsafe.Pointer(&rc)))
+	return rc.R - rc.L, rc.B - rc.T
+}
+
+func guiSetScrollInfo(bar int, content, page, pos int32, cfg *scrollCfg) {
+	if content < 1 {
+		content = 1
+	}
+	if page < 1 {
+		page = 1
+	}
+	min, max := int32(0), content-1
+	if cfg.valid && cfg.min == min && cfg.max == max && cfg.page == page && cfg.pos == pos {
+		return
+	}
+	*cfg = scrollCfg{valid: true, min: min, max: max, page: page, pos: pos}
+	si := scrollInfo{
+		CbSize: uint32(unsafe.Sizeof(scrollInfo{})),
+		FMask:  sifRange | sifPage | sifPos,
+		NMin:   min,
+		NMax:   max,
+		NPage:  uint32(page),
+		NPos:   pos,
+	}
+	procSetScrollInfo.Call(guiHWnd, uintptr(bar), uintptr(unsafe.Pointer(&si)), 1)
+}
+
+func guiUpdateScrollbars() {
+	if guiHWnd == 0 || guiUpdatingScroll {
+		return
+	}
+	guiUpdatingScroll = true
+	defer func() { guiUpdatingScroll = false }()
+	cw, ch := guiClientSize()
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+	vBarW, _, _ := procGetSysMetrics.Call(smCxVScroll)
+	hBarH, _, _ := procGetSysMetrics.Call(smCyHScroll)
+	vW, hH := int32(vBarW), int32(hBarH)
+	baseW, baseH := cw, ch
+	if guiShowV {
+		baseW += vW
+	}
+	if guiShowH {
+		baseH += hH
+	}
+	needV, needH := false, false
+	for i := 0; i < 4; i++ {
+		availW, availH := baseW, baseH
+		if needV {
+			availW -= vW
+		}
+		if needH {
+			availH -= hH
+		}
+		nv := guiL.h > availH
+		nh := guiL.w > availW
+		if nv == needV && nh == needH {
+			break
+		}
+		needV, needH = nv, nh
+	}
+	if needV != guiShowV {
+		v := uintptr(0)
+		if needV {
+			v = 1
+		}
+		procShowScrollBar.Call(guiHWnd, sbVert, v)
+		guiShowV = needV
+	}
+	if needH != guiShowH {
+		v := uintptr(0)
+		if needH {
+			v = 1
+		}
+		procShowScrollBar.Call(guiHWnd, sbHorz, v)
+		guiShowH = needH
+	}
+	cw, ch = guiClientSize()
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+	maxX := guiL.w - cw
+	if maxX < 0 {
+		maxX = 0
+	}
+	maxY := guiL.h - ch
+	if maxY < 0 {
+		maxY = 0
+	}
+	guiMaxScrollX, guiMaxScrollY = maxX, maxY
+	if guiScrollX > maxX {
+		guiScrollX = maxX
+	}
+	if guiScrollX < 0 {
+		guiScrollX = 0
+	}
+	if guiScrollY > maxY {
+		guiScrollY = maxY
+	}
+	if guiScrollY < 0 {
+		guiScrollY = 0
+	}
+	guiSetScrollInfo(sbVert, guiL.h, ch, guiScrollY, &guiVScrollCfg)
+	guiSetScrollInfo(sbHorz, guiL.w, cw, guiScrollX, &guiHScrollCfg)
+}
+
+func guiScrollTo(vertical bool, pos int32) {
+	if vertical {
+		if pos < 0 {
+			pos = 0
+		}
+		if pos > guiMaxScrollY {
+			pos = guiMaxScrollY
+		}
+		if pos == guiScrollY {
+			return
+		}
+		guiScrollY = pos
+	} else {
+		if pos < 0 {
+			pos = 0
+		}
+		if pos > guiMaxScrollX {
+			pos = guiMaxScrollX
+		}
+		if pos == guiScrollX {
+			return
+		}
+		guiScrollX = pos
+	}
+	guiHover = 0
+	guiUpdateScrollbars()
+	guiInvalidate()
+}
+
+func guiHandleScroll(vertical bool, wParam uintptr) {
+	if guiHWnd == 0 {
+		return
+	}
+	code := int(wParam & 0xffff)
+	if code == sbEndScroll {
+		return
+	}
+	cw, ch := guiClientSize()
+	line := s(40)
+	if line < 1 {
+		line = 1
+	}
+	page := ch
+	if !vertical {
+		page = cw
+	}
+	pageStep := page - line
+	if pageStep < line {
+		pageStep = line
+	}
+	cur, max := guiScrollX, guiMaxScrollX
+	bar := sbHorz
+	if vertical {
+		cur, max = guiScrollY, guiMaxScrollY
+		bar = sbVert
+	}
+	switch code {
+	case sbLineUp:
+		cur -= line
+	case sbLineDown:
+		cur += line
+	case sbPageUp:
+		cur -= pageStep
+	case sbPageDown:
+		cur += pageStep
+	case sbThumbPos, sbThumbTrack:
+		var si scrollInfo
+		si.CbSize = uint32(unsafe.Sizeof(scrollInfo{}))
+		si.FMask = sifTrackPos
+		if ok, _, _ := procGetScrollInfo.Call(guiHWnd, uintptr(bar), uintptr(unsafe.Pointer(&si))); ok != 0 {
+			cur = si.NTrackPos
+		} else {
+			cur = int32(int16(uint16(wParam >> 16)))
+		}
+	case sbTop:
+		cur = 0
+	case sbBottom:
+		cur = max
+	default:
+		return
+	}
+	guiScrollTo(vertical, cur)
 }
 
 /* ---------- painting ---------- */
@@ -753,8 +1017,9 @@ func guiPaint(hwnd uintptr) {
 		guiText(mem, d.File, rect{row.L + s(212), row.T, row.R - s(96), row.B}, fontRow, colText, dtSingleLine|dtVCenter|dtEndEllipsis|dtNoPrefix)
 		guiText(mem, fmtSize(d.Speed)+"/s", rect{row.R - s(92), row.T, row.R - s(10), row.B}, fontRowB, colAccent, dtRight|dtSingleLine|dtVCenter|dtNoPrefix)
 	}
-	if len(snap.Downloads) == 0 {
-		empty := rect{L.connRows[0].L, L.connRows[0].T, L.connRows[2].R, L.connRows[2].B}
+	if len(snap.Downloads) == 0 && len(L.connRows) > 0 {
+		first, last := L.connRows[0], L.connRows[len(L.connRows)-1]
+		empty := rect{first.L, first.T, last.R, last.B}
 		guiText(mem, "暂无下载连接", empty, fontRow, colMuted, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
 	}
 
@@ -795,7 +1060,12 @@ func guiPaint(hwnd uintptr) {
 	guiRoundFill(mem, L.btnExit, s(12), bg, border)
 	guiText(mem, "退出", L.btnExit, fontBtn, fg, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
 
-	procBitBlt.Call(hdc, 0, 0, uintptr(L.w), uintptr(L.h), mem, 0, 0, 0x00CC0020)
+	cw, ch := guiClientSize()
+	if cw <= 0 || ch <= 0 {
+		cw, ch = L.w, L.h
+	}
+	guiFill(hdc, rect{0, 0, cw, ch}, colBg)
+	procBitBlt.Call(hdc, 0, 0, uintptr(cw), uintptr(ch), mem, uintptr(guiScrollX), uintptr(guiScrollY), 0x00CC0020)
 	procSelectObj.Call(mem, old)
 	procDeleteObj.Call(bmp)
 	procDeleteDC.Call(mem)
@@ -844,6 +1114,41 @@ func guiClick(id int) {
 	}
 }
 
+func guiSameSnap(a, b statSnapshot) bool {
+	if a.Total != b.Total || a.Peak != b.Peak || len(a.Downloads) != len(b.Downloads) || len(a.Hist) != len(b.Hist) {
+		return false
+	}
+	for i := range a.Hist {
+		if a.Hist[i] != b.Hist[i] {
+			return false
+		}
+	}
+	for i := range a.Downloads {
+		if a.Downloads[i] != b.Downloads[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func guiRefreshStats() {
+	if guiStats == nil {
+		return
+	}
+	snap := guiStats.snapshot()
+	if guiHasSnap && guiSameSnap(guiLastSnap, snap) {
+		return
+	}
+	guiLastSnap = snap
+	guiHasSnap = true
+	if len(snap.Downloads) != guiDlCount {
+		guiDlCount = len(snap.Downloads)
+		guiBuildLayout()
+		guiUpdateScrollbars()
+	}
+	guiInvalidate()
+}
+
 func guiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	switch message {
 	case wmEraseBkgnd:
@@ -852,17 +1157,46 @@ func guiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		guiPaint(hwnd)
 		return 0
 	case wmTimer:
-		if wParam != 3 {
-			procKillTimer.Call(hwnd, wParam)
-			switch wParam {
-			case 1:
-				guiCopied = -1
-			case 4:
-				guiMsg = ""
-				guiMsgErr = false
-			}
+		if wParam == 3 {
+			guiRefreshStats()
+			return 0
+		}
+		procKillTimer.Call(hwnd, wParam)
+		switch wParam {
+		case 1:
+			guiCopied = -1
+		case 4:
+			guiMsg = ""
+			guiMsgErr = false
 		}
 		guiInvalidate()
+		return 0
+	case wmVScroll:
+		guiHandleScroll(true, wParam)
+		return 0
+	case wmHScroll:
+		guiHandleScroll(false, wParam)
+		return 0
+	case wmMouseWheel:
+		delta := int32(int16(uint16(wParam >> 16)))
+		if delta == 0 {
+			return 0
+		}
+		guiWheelDelta += int(delta)
+		steps := guiWheelDelta / 120
+		if steps == 0 {
+			return 0
+		}
+		guiWheelDelta -= steps * 120
+		step := s(48)
+		if step < 1 {
+			step = 1
+		}
+		if guiMaxScrollY == 0 && guiMaxScrollX > 0 {
+			guiScrollTo(false, guiScrollX-int32(steps)*step)
+		} else {
+			guiScrollTo(true, guiScrollY-int32(steps)*step)
+		}
 		return 0
 	case wmMouseMove:
 		var tme = trackMouseEvent{CbSize: uint32(unsafe.Sizeof(trackMouseEvent{})), DwFlags: 2, HWnd: hwnd}
@@ -917,6 +1251,12 @@ func guiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			procShowWin.Call(hwnd, swHide)
 			return 0
 		}
+		if guiUpdatingScroll {
+			return 0
+		}
+		guiUpdateScrollbars()
+		guiInvalidate()
+		return 0
 	case wmClose:
 		// Closing the window keeps the program running in the tray.
 		procShowWin.Call(hwnd, swHide)
@@ -1053,9 +1393,10 @@ func runWindowsGUI(cfg *Config, s *Server, urls []string, stop func()) {
 	}
 	procRegister.Call(uintptr(unsafe.Pointer(&wc)))
 
-	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsVisible)
+	frameStyle := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsThickFrame | wsMaximizeBox | wsMinimizeBox | wsVisible)
+	style := frameStyle | uintptr(wsVScroll|wsHScroll)
 	wr := rect{0, 0, guiL.w, guiL.h}
-	procAdjustRect.Call(uintptr(unsafe.Pointer(&wr)), style, 0, 0)
+	procAdjustRect.Call(uintptr(unsafe.Pointer(&wr)), frameStyle, 0, 0)
 	owl, oht := wr.R-wr.L, wr.B-wr.T
 	var wa rect
 	procSysParams.Call(0x0030, 0, uintptr(unsafe.Pointer(&wa)), 0) // SPI_GETWORKAREA
@@ -1070,6 +1411,9 @@ func runWindowsGUI(cfg *Config, s *Server, urls []string, stop func()) {
 		return
 	}
 	guiHWnd = hwnd
+	procShowScrollBar.Call(hwnd, sbVert, 0)
+	procShowScrollBar.Call(hwnd, sbHorz, 0)
+	guiShowV, guiShowH = false, false
 
 	// Tray icon
 	guiNid = notifyIconData{
@@ -1084,6 +1428,7 @@ func runWindowsGUI(cfg *Config, s *Server, urls []string, stop func()) {
 	copy(guiNid.SzTip[:], tip)
 	procNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&guiNid)))
 
+	guiUpdateScrollbars()
 	procShowWin.Call(hwnd, swShowNormal)
 	procUpdateWin.Call(hwnd)
 	procSetTimer.Call(hwnd, 3, 500, 0) // refresh transfer stats
