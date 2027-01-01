@@ -1256,7 +1256,7 @@ $('btnQr').innerHTML = SVG.qr; $('btnQr').onclick = openQR;
 
 /* ---------- uploads ---------- */
 const UP_H = 44;
-const upPanel = { items: [], total: 0, done: 0, active: false, rs: -1, re: -1 };
+const upPanel = { items: [], total: 0, done: 0, active: false, rs: -1, re: -1, cursor: 0, taskId: 0 };
 $('upClose').innerHTML = SVG.close;
 $('upClose').onclick = () => { if (!upPanel.active) $('uploadPanel').classList.remove('show'); };
 function upPaint(it) {
@@ -1291,6 +1291,16 @@ function upRender() {
   const inner = $('upInner'); inner.textContent = ''; inner.style.height = n * UP_H + 'px'; inner.appendChild(frag);
 }
 $('upList').addEventListener('scroll', upRender);
+function upAppend(files, basePath) {
+  const items = upPanel.items;
+  for (const f of files) {
+    items.push({ rel: f.rel || f.file.name, file: f.file, base: basePath, state: 'wait', pct: 0 });
+  }
+  upPanel.total = items.length;
+  $('upInner').style.height = upPanel.total * UP_H + 'px';
+  $('upTitle').textContent = `上传任务 (${upPanel.done}/${upPanel.total})`;
+  upRender();
+}
 function upFollow(i) {
   const list = $('upList'), h = list.clientHeight || 260, y = i * UP_H, top = list.scrollTop;
   if (y >= top && y + UP_H <= top + h) return;
@@ -1319,9 +1329,9 @@ function xhrPut(url, file, it) {
     x.send(file);
   });
 }
-async function ensureDirs(relPath, created) {
+async function ensureDirs(relPath, basePath, created) {
   const parts = relPath.split('/').filter(Boolean); parts.pop(); // drop file name
-  let cur = state.path;
+  let cur = basePath;
   for (const seg of parts) {
     cur += seg + '/';
     if (created.has(cur)) continue;
@@ -1338,25 +1348,29 @@ async function destExists(destSegs) {
     return !!(j.exists && !j.dir);
   } catch { return false; }
 }
-async function uploadMany(files) {
+async function uploadMany(files, basePath = state.path) {
   if (!files.length) return;
   if (!hasPerm('u')) { toast('没有上传权限', 'err'); return; }
-  if (upPanel.active) { toast('正在上传，请稍候'); return; }
-  const items = files.map(f => ({ rel: f.rel || f.file.name, file: f.file, state: 'wait', pct: 0 }));
-  upPanel.items = items; upPanel.total = items.length; upPanel.done = 0; upPanel.active = true; upPanel.rs = upPanel.re = -1;
+  if (upPanel.active) {
+    upAppend(files, basePath);
+    toast(`已追加 ${files.length} 个文件到上传队列`);
+    return;
+  }
+  const taskId = ++upPanel.taskId;
+  upPanel.items = []; upPanel.total = 0; upPanel.done = 0; upPanel.cursor = 0; upPanel.active = true; upPanel.rs = upPanel.re = -1;
   $('uploadPanel').classList.add('show');
-  $('upTitle').textContent = `上传任务 (0/${items.length})`;
   $('upList').scrollTop = 0;
-  upRender();
+  upAppend(files, basePath);
   const created = new Set();
   let okCount = 0, overwriteAll = false;
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
+  while (upPanel.cursor < upPanel.items.length && upPanel.taskId === taskId) {
+    const i = upPanel.cursor++;
+    const it = upPanel.items[i];
     it.state = 'up'; it.pct = 0; upPaint(it); upFollow(i); upRender();
     let skipped = false;
     try {
-      if (it.rel.includes('/')) await ensureDirs(it.rel, created);
-      const destSegs = segsOfPath(state.path).concat(it.rel.split('/'));
+      if (it.rel.includes('/')) await ensureDirs(it.rel, it.base, created);
+      const destSegs = segsOfPath(it.base).concat(it.rel.split('/'));
       const destUrl = '/' + encodePath(destSegs);
       let needOverwrite = false;
       if (await destExists(destSegs)) {
@@ -1393,7 +1407,7 @@ async function uploadMany(files) {
   }
   upPanel.active = false;
   if (okCount) { toast(`上传完成 ${okCount} 个文件`, 'ok'); loadList(); }
-  setTimeout(() => { if (!upPanel.active) $('uploadPanel').classList.remove('show'); }, 3500);
+  setTimeout(() => { if (upPanel.taskId === taskId && !upPanel.active) $('uploadPanel').classList.remove('show'); }, 3500);
 }
 $('fileInput').addEventListener('change', e => {
   const files = [...e.target.files].map(f => ({file:f})); e.target.value = ''; uploadMany(files);
@@ -1415,6 +1429,7 @@ listCard.addEventListener('drop', async e => {
   e.preventDefault(); dragDepth = 0; listCard.classList.remove('dragging');
   if (state.search.active) { toast('请先退出搜索再上传', 'err'); return; }
   if (!hasPerm('u')) { toast('没有上传权限', 'err'); return; }
+  const basePath = state.path;
   const items = e.dataTransfer && e.dataTransfer.items;
   const out = [];
   if (items && items.length && items[0].webkitGetAsEntry) {
@@ -1423,7 +1438,7 @@ listCard.addEventListener('drop', async e => {
   } else if (e.dataTransfer.files) {
     for (const f of e.dataTransfer.files) out.push({file:f, rel:f.name});
   }
-  uploadMany(out);
+  uploadMany(out, basePath);
 });
 function readAllEntries(reader) {
   return new Promise(resolve => {
