@@ -18,11 +18,23 @@
 
 ![上传任务进度](docs/screenshots/upload.png)
 
+### 上传途中追加文件
+
+大文件上传期间继续拖拽、选择或粘贴文件时，会直接追加到当前上传队列，右下角提示追加数量并更新总数/进度，不会打断正在上传的文件；队列使用游标推进与虚拟滚动，追加数万文件也不会全量遍历导致页面卡顿。
+
+![上传途中追加文件](docs/screenshots/upload-append.png)
+
 ### 覆盖已有文件确认
 
 网页上传遇到同名文件时先弹出确认框，可选择跳过、全部覆盖或覆盖；覆盖前旧文件会移入 `.Trash` 备份。
 
 ![覆盖已有文件确认](docs/screenshots/overwrite.png)
+
+### 文件名搜索
+
+顶部搜索框支持按文件名搜索当前文件夹或全部文件夹（含子目录），结果可按名称/大小/修改时间排序并分页，顶部显示索引就绪或同步状态；每条结果展示所在路径，并可一键打开所在文件夹。
+
+![文件名搜索](docs/screenshots/search.png)
 
 ### 在线文本编辑
 
@@ -36,11 +48,26 @@
 
 ![图片在线预览](docs/screenshots/image-preview.png)
 
+### 二维码扫码访问
+
+右上角二维码按钮离线生成当前目录的访问地址二维码，支持一键复制链接；用 `127.0.0.1` / `localhost` 打开时会自动换成局域网 IP，手机在同一网络下扫码即可访问。
+
+![二维码扫码访问](docs/screenshots/qr.png)
+
 ### 深色主题
 
 自动跟随系统明暗主题，也可用右上角按钮手动切换。
 
 ![深色主题](docs/screenshots/files-dark.png)
+
+## 下载与发布
+
+从 [GitHub Releases](https://github.com/qjj2857/webd-go/releases/latest) 下载对应平台的压缩包。压缩包已附带默认 `webd.conf`，解压后即可直接运行：
+
+- Windows：双击 `webd-go.exe`（无控制台窗口、带托盘 GUI），或运行 `webd-go-console.exe` 查看控制台日志
+- Linux：运行 `./webd-go`（如无执行权限先执行 `chmod +x webd-go`）
+
+默认监听 `9212` 端口，共享目录为程序同级的 `web` 文件夹（不存在会自动创建）。默认示例账号为 `admin` / `yourpassword`，对外使用前请先修改 `webd.conf` 中的密码与权限。
 
 ## 功能一览
 
