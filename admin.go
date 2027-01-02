@@ -229,11 +229,12 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			seen := map[string]bool{}
 			for _, u := range fresh.Users {
-				if seen[u.Name] {
-					err = fmt.Errorf("duplicate user in config: %s", u.Name)
+				key := strings.ToLower(u.Name)
+				if seen[key] {
+					err = fmt.Errorf("duplicate user in config (case-insensitive): %s", u.Name)
 					break
 				}
-				seen[u.Name] = true
+				seen[key] = true
 			}
 		}
 	}
@@ -261,7 +262,7 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"saved": true, "version": hex.EncodeToString(next[:])})
 }
 func validAdminName(v string) bool {
-	if v == "" || len(v) > 64 {
+	if v == "" || len(v) > 64 || strings.HasPrefix(v, "@") {
 		return false
 	}
 	for _, r := range v {
@@ -296,11 +297,14 @@ func canonicalPerm(v string) string {
 }
 func validateAdminInput(in adminConfigInput) error {
 	users := map[string]bool{}
+	foldedUsers := map[string]bool{}
 	for _, u := range in.Users {
-		if !validAdminName(u.Name) || users[u.Name] {
+		key := strings.ToLower(u.Name)
+		if !validAdminName(u.Name) || users[u.Name] || foldedUsers[key] {
 			return fmt.Errorf("invalid or duplicate user %q", u.Name)
 		}
 		users[u.Name] = true
+		foldedUsers[key] = true
 		if len(u.Password) > 1024 {
 			return fmt.Errorf("password too long")
 		}

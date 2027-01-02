@@ -82,3 +82,40 @@ func TestMeAndListExposeIsAdminFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminValidationRejectsCaseCollidingUsersAndAtPrefix(t *testing.T) {
+	for _, name := range []string{"@g", "@private", "@shared", "@users"} {
+		if validAdminName(name) {
+			t.Fatalf("validAdminName(%q) = true, want false", name)
+		}
+	}
+	base := func() adminConfigInput {
+		return adminConfigInput{
+			Users:  []adminConfigUser{{Name: "alice", Perms: "rl"}, {Name: "admin", Perms: "rl"}},
+			Groups: map[string][]string{},
+			Shares: []adminConfigShare{},
+			Grants: []adminConfigGrant{},
+			Admins: []string{"admin"},
+		}
+	}
+	in := base()
+	in.Users = append(in.Users, adminConfigUser{Name: "Bob", Perms: "rl"}, adminConfigUser{Name: "bob", Perms: "rl"})
+	if err := validateAdminInput(in); err == nil {
+		t.Fatal("case-insensitive duplicate users were accepted")
+	}
+	in = base()
+	in.Users = append(in.Users, adminConfigUser{Name: "@g", Perms: "rl"})
+	if err := validateAdminInput(in); err == nil {
+		t.Fatal("@-prefixed user was accepted")
+	}
+	in = base()
+	in.Groups["@g"] = []string{"alice"}
+	if err := validateAdminInput(in); err == nil {
+		t.Fatal("@-prefixed group was accepted")
+	}
+	in = base()
+	in.Shares = append(in.Shares, adminConfigShare{ID: "@private", Name: "Private", Root: "private"})
+	if err := validateAdminInput(in); err == nil {
+		t.Fatal("@-prefixed share ID was accepted")
+	}
+}

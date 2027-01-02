@@ -400,7 +400,35 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			cfg.AllowRootUpload = !(len(toks) == 1 || parseBool(toks[1]))
 		}
 	}
-	return sc.Err()
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	return validateLoadedConfigNames(cfg)
+}
+
+func validateLoadedConfigNames(cfg *Config) error {
+	seen := map[string]bool{}
+	for _, u := range cfg.Users {
+		if strings.HasPrefix(u.Name, "@") {
+			return fmt.Errorf("invalid user name: %s", u.Name)
+		}
+		key := strings.ToLower(u.Name)
+		if seen[key] {
+			return fmt.Errorf("duplicate user in config (case-insensitive): %s", u.Name)
+		}
+		seen[key] = true
+	}
+	for group := range cfg.Groups {
+		if strings.HasPrefix(group, "@") {
+			return fmt.Errorf("invalid group name: %s", group)
+		}
+	}
+	for id := range cfg.Shares {
+		if strings.HasPrefix(id, "@") {
+			return fmt.Errorf("invalid share id: %s", id)
+		}
+	}
+	return nil
 }
 
 func findDefaultConfig(dir string) (string, bool) {
@@ -574,6 +602,9 @@ func loadConfigPath(explicit string) (*Config, error) {
 			configPath = absolute
 		}
 	}
+	if err := validateLoadedConfigNames(cfg); err != nil {
+		return nil, err
+	}
 	cfg.configAbsPath = configPath
 	ov.configPath = configPath
 	cfg.cli = ov
@@ -656,6 +687,9 @@ func loadConfigForReload(data []byte, ov cliOverrides) (*Config, error) {
 	}
 	cfg.Users = append(cfg.Users, ov.users...)
 	cfg.Hosts = append(cfg.Hosts, ov.hosts...)
+	if err := validateLoadedConfigNames(cfg); err != nil {
+		return nil, err
+	}
 	if abs, err := filepath.Abs(cfg.Root); err == nil {
 		cfg.Root = abs
 	}
