@@ -1,0 +1,269 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"golang.org/x/net/webdav"
+)
+
+// webDAVHandler authenticates with the existing Basic Auth / guest policy and
+// applies the existing path visibility rules before dispatching RFC 4918.
+func (s *Server) webDAVHandler() http.Handler {
+	locks := webdav.NewMemLS()
+	dav := &webdav.Handler{
+		FileSystem: secureDAVFS{server: s},
+		LockSystem: locks,
+		Logger: func(r *http.Request, err error) {
+			if err != nil {
+				dlog("webdav %s %s: %v", r.Method, r.URL.Path, err)
+			}
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isBanned(clientIP(r)) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		perm, _, logged, failed := s.auth(r)
+		if failed || (!logged && perm == 0 && len(s.liveCfg().users) > 0) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="webd-go WebDAV", charset="UTF-8"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !perm.Has(PermL) && !perm.Has(PermR) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		pathPerm := Perm(0)
+		if perm.Has(PermS) {
+			pathPerm |= PermS
+		}
+		if _, _, code := s.resolve(r.URL.Path, pathPerm); code != 0 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == "PROPFIND" || r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" {
+			if !perm.Has(PermL) && r.Method == "PROPFIND" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			if (r.Method == "GET" || r.Method == "HEAD") && !perm.Has(PermR) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		} else if r.Method == "PUT" || r.Method == "MKCOL" || r.Method == "LOCK" {
+			if !perm.Has(PermU) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		} else if r.Method == "DELETE" || r.Method == "MOVE" || r.Method == "COPY" || r.Method == "UNLOCK" || r.Method == "PROPPATCH" {
+			if r.Method == "PROPPATCH" {
+				if !perm.Has(PermU) {
+					http.Error(w, "forbidden", http.StatusForbidden)
+					return
+				}
+			} else if !perm.Has(PermM) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		requestDAV := *dav
+		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm}
+		if r.Method == "PUT" {
+			tracked := &trackedBody{ReadCloser: r.Body}
+			r = r.Clone(context.WithValue(r.Context(), uploadBodyKey{}, tracked))
+			r.Body = tracked
+		}
+		// An omitted PROPFIND Depth means infinity in the handler. Cap it at one
+		// level so opening the 75TB share root cannot recursively walk the tree.
+		if r.Method == "PROPFIND" && (r.Header.Get("Depth") == "" || strings.EqualFold(r.Header.Get("Depth"), "infinity")) {
+			r = r.Clone(r.Context())
+			r.Header.Set("Depth", "1")
+		}
+		requestDAV.ServeHTTP(w, r)
+	})
+}
+
+type secureDAVFS struct {
+	server *Server
+	perms  Perm
+}
+
+func (fs secureDAVFS) resolved(name string) (string, string, error) {
+	rel, full, code := fs.server.resolve(name, fs.perms)
+	if code != 0 {
+		return "", "", os.ErrNotExist
+	}
+	return rel, full, nil
+}
+
+func (fs secureDAVFS) Mkdir(ctx context.Context, name string, mode os.FileMode) error {
+	rel, full, err := fs.resolved(name)
+	if err != nil || rel == "" {
+		return os.ErrPermission
+	}
+	if !validWinName(path.Base(rel)) {
+		return os.ErrInvalid
+	}
+	return os.Mkdir(full, mode.Perm())
+}
+
+func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode os.FileMode) (webdav.File, error) {
+	rel, full, err := fs.resolved(name)
+	if err != nil {
+		return nil, err
+	}
+	if rel == "" && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+		return nil, os.ErrPermission
+	}
+	if strings.Contains(rel, "/.Trash/") || strings.HasPrefix(rel, ".Trash/") || strings.HasPrefix(path.Base(rel), ".webd-upload-") {
+		return nil, os.ErrNotExist
+	}
+	if !validWinName(path.Base(rel)) {
+		return nil, os.ErrInvalid
+	}
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+		return os.OpenFile(full, flag, mode.Perm())
+	}
+	if !fs.perms.Has(PermU) || rel == "" || (path.Dir(rel) == "." && !fs.server.liveCfg().allowRootUpload) {
+		return nil, os.ErrPermission
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		return nil, err
+	}
+	token := make([]byte, 12)
+	if _, err := rand.Read(token); err != nil {
+		return nil, err
+	}
+	tmp := filepath.Join(filepath.Dir(full), ".webd-upload-"+hex.EncodeToString(token))
+	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode.Perm())
+	if err != nil {
+		return nil, err
+	}
+	body, _ := ctx.Value(uploadBodyKey{}).(*trackedBody)
+	return &davUploadFile{File: f, fs: fs, rel: rel, full: full, temp: tmp, body: body}, nil
+}
+
+type uploadBodyKey struct{}
+
+type trackedBody struct {
+	http.ReadCloser
+	mu  sync.Mutex
+	err error
+}
+
+func (b *trackedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.mu.Lock()
+		b.err = err
+		b.mu.Unlock()
+	}
+	return n, err
+}
+
+func (b *trackedBody) failed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err != nil
+}
+
+type davUploadFile struct {
+	*os.File
+	fs              secureDAVFS
+	rel, full, temp string
+	body            *trackedBody
+}
+
+func (f *davUploadFile) Close() error {
+	if err := f.File.Close(); err != nil {
+		_ = os.Remove(f.temp)
+		return err
+	}
+	if f.body != nil && f.body.failed() {
+		_ = os.Remove(f.temp)
+		return errors.New("incomplete WebDAV upload discarded")
+	}
+	var backup string
+	if _, err := os.Lstat(f.full); err == nil {
+		backup, _, err = f.fs.server.moveToTrash(f.full, f.rel)
+		if err != nil {
+			_ = os.Remove(f.temp)
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		_ = os.Remove(f.temp)
+		return err
+	}
+	if err := os.Rename(f.temp, f.full); err != nil {
+		_ = os.Remove(f.temp)
+		if backup != "" {
+			_ = os.Rename(backup, f.full)
+		}
+		return err
+	}
+	return nil
+}
+
+func (fs secureDAVFS) RemoveAll(ctx context.Context, name string) error {
+	rel, full, err := fs.resolved(name)
+	if err != nil || rel == "" {
+		return os.ErrPermission
+	}
+	if _, err := os.Lstat(full); err != nil {
+		return err
+	}
+	if _, _, err := fs.server.moveToTrash(full, rel); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (fs secureDAVFS) Rename(ctx context.Context, oldName, newName string) error {
+	oldRel, oldFull, err := fs.resolved(oldName)
+	if err != nil || oldRel == "" {
+		return os.ErrPermission
+	}
+	newRel, newFull, err := fs.resolved(newName)
+	if err != nil || newRel == "" || !validWinName(path.Base(newRel)) {
+		return os.ErrPermission
+	}
+	if oldRel == newRel {
+		return nil
+	}
+	if _, err := os.Lstat(newFull); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(oldFull, newFull)
+}
+
+func (fs secureDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	_, full, err := fs.resolved(name)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(full)
+}
+
+func webDAVTLSFiles(cfg *Config) (cert, key string) {
+	cert, key = cfg.WebDAVTLSCert, cfg.WebDAVTLSKey
+	if cert != "" && !filepath.IsAbs(cert) {
+		cert = filepath.Join(filepath.Dir(cfg.Path), cert)
+	}
+	if key != "" && !filepath.IsAbs(key) {
+		key = filepath.Join(filepath.Dir(cfg.Path), key)
+	}
+	return cert, key
+}

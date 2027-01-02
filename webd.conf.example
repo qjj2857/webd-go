@@ -10,6 +10,18 @@ Webd.Root "web"
 Webd.Listen 9212
 # Webd.Listen [::]:9212,Dual
 
+# WebDAV 独立监听，默认关闭。启用后未配置监听地址时默认使用 9213。
+# WebDAV 复用下方 Webd.User / Webd.Guest 认证及共享目录。
+# WebDAV 与网页权限映射：PROPFIND=l，GET/HEAD=r，PUT/MKCOL/LOCK=u，
+# DELETE/MOVE/COPY=m。DELETE 移入现有 .Trash 回收站。
+# Webd.WebDAV true
+# Webd.WebDAV.Listen 9213
+
+# 配置证书和私钥后 WebDAV 监听使用 HTTPS；两项必须同时配置。
+# 相对路径相对于 webd.conf 所在目录。证书可使用 PEM fullchain。
+# Webd.WebDAV.TLSCert "cert/fullchain.pem"
+# Webd.WebDAV.TLSKey "cert/privatekey.pem"
+
 # 用户权限、用户名、密码
 # 权限: r=读取 l=列目录 u=上传/编辑保存 m=删除/重命名/移动 S=显示隐藏文件 D=仅前端下载链接加 download 属性（兼容保留，服务端不限制）
 Webd.User rlumSD admin yourpassword

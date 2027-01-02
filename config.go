@@ -80,17 +80,21 @@ type User struct {
 }
 
 type Config struct {
-	Root         string
-	Path         string
-	Listen       []string
-	Users        []User
-	Guest        Perm // unauthenticated permissions, used as-is even when Users exist
-	Hide         bool
-	Debug        bool
-	Browser      string
-	MaxSpeed     int64
-	MaxConnSpeed int64
-	Bans         map[string]int64
+	Root          string
+	Path          string
+	Listen        []string
+	WebDAV        bool
+	WebDAVListen  []string
+	WebDAVTLSCert string
+	WebDAVTLSKey  string
+	Users         []User
+	Guest         Perm // unauthenticated permissions, used as-is even when Users exist
+	Hide          bool
+	Debug         bool
+	Browser       string
+	MaxSpeed      int64
+	MaxConnSpeed  int64
+	Bans          map[string]int64
 	// AllowRootUpload permits uploading files directly into the share root.
 	// It is false by default (root uploads are refused), which guards against
 	// accidentally pasting a hash-route browser URL such as
@@ -201,6 +205,20 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 		case "webd.listen":
 			if len(toks) > 1 {
 				cfg.Listen = append(cfg.Listen, toks[1])
+			}
+		case "webd.webdav":
+			cfg.WebDAV = len(toks) == 1 || parseBool(toks[1])
+		case "webd.webdav.listen":
+			if len(toks) > 1 {
+				cfg.WebDAVListen = append(cfg.WebDAVListen, toks[1])
+			}
+		case "webd.webdav.tlscert":
+			if len(toks) > 1 {
+				cfg.WebDAVTLSCert = toks[1]
+			}
+		case "webd.webdav.tlskey":
+			if len(toks) > 1 {
+				cfg.WebDAVTLSKey = toks[1]
 			}
 		case "webd.user":
 			if len(toks) >= 4 {
@@ -331,6 +349,9 @@ func loadConfig() (*Config, error) {
 			return nil, fmt.Errorf("create default root: %w", err)
 		}
 	}
+	if cfg.WebDAV && len(cfg.WebDAVListen) == 0 {
+		cfg.WebDAVListen = []string{"9213"}
+	}
 	if root != "" {
 		cfg.Root = root
 		ov.rootSet = true
@@ -413,6 +434,9 @@ func loadConfigForReload(data []byte, ov cliOverrides) (*Config, error) {
 	}
 	if cfg.Root == "" {
 		cfg.Root = "web"
+	}
+	if cfg.WebDAV && len(cfg.WebDAVListen) == 0 {
+		cfg.WebDAVListen = []string{"9213"}
 	}
 	if ov.listenSet {
 		cfg.Listen = append([]string(nil), ov.listens...)

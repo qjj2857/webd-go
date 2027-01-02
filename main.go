@@ -59,6 +59,45 @@ func main() {
 		fmt.Printf("webd-go: listening on %s (root: %s)\n", ln.Addr(), cfg.Root)
 		dlog("listening on %s", ln.Addr())
 	}
+	if cfg.WebDAV {
+		cert, key := webDAVTLSFiles(cfg)
+		if (cert == "") != (key == "") {
+			fatal(fmt.Errorf("WebDAV TLS requires both Webd.WebDAV.TLSCert and Webd.WebDAV.TLSKey"))
+		}
+		if cert != "" {
+			if _, err := os.Stat(cert); err != nil {
+				fatal(fmt.Errorf("WebDAV TLS certificate: %w", err))
+			}
+			if _, err := os.Stat(key); err != nil {
+				fatal(fmt.Errorf("WebDAV TLS private key: %w", err))
+			}
+		}
+		for _, spec := range cfg.WebDAVListen {
+			ln, err := net.Listen("tcp", normalizeListen(spec))
+			if err != nil {
+				fatal(err)
+			}
+			hs := &http.Server{Handler: srv.webDAVHandler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second}
+			srvs = append(srvs, hs)
+			go func() {
+				var err error
+				if cert != "" {
+					err = hs.ServeTLS(ln, cert, key)
+				} else {
+					err = hs.Serve(ln)
+				}
+				if err != nil && err != http.ErrServerClosed {
+					fmt.Fprintln(os.Stderr, "webd-go:", err)
+				}
+			}()
+			protocol := "http"
+			if cert != "" {
+				protocol = "https"
+			}
+			fmt.Printf("webd-go: WebDAV listening on %s://%s\n", protocol, ln.Addr())
+			dlog("WebDAV listening on %s://%s", protocol, ln.Addr())
+		}
+	}
 
 	stop := func() {
 		dlog("shutting down")
