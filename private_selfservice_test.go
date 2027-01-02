@@ -49,7 +49,7 @@ func TestPrivateShareSelfService(t *testing.T) {
 	if len(s.liveCfg().privateGrants) != 1 || s.liveCfg().privateGrants[0].Owner != "alice" {
 		t.Fatal("grant not applied")
 	}
-	if code, b := call("GET", "alice", ""); code != 200 || !strings.Contains(string(b), "项目") {
+	if code, b := call("GET", "alice", ""); code != 200 || !strings.Contains(string(b), `"perms":"rlu"`) {
 		t.Fatalf("list own: %d %s", code, b)
 	}
 	if code, b := call("GET", "bob", ""); code != 200 || !strings.Contains(string(b), "项目") {

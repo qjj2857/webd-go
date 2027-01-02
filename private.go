@@ -222,10 +222,10 @@ func (s *Server) handlePrivateShares(w http.ResponseWriter, r *http.Request) {
 	live := s.liveCfg()
 	switch r.Method {
 	case http.MethodGet:
-		var out []PrivateGrant
+		out := make([]adminPrivateGrant, 0)
 		for _, g := range live.privateGrants {
 			if g.Owner == user || g.Subject == user {
-				out = append(out, g)
+				out = append(out, adminPrivateGrant{Owner: g.Owner, Subject: g.Subject, Path: g.Path, Perms: g.Perms.String()})
 			}
 		}
 		writeJSON(w, 200, map[string]any{"shares": out})
@@ -360,7 +360,7 @@ func (s *Server) handlePrivateShares(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		action = "private-unshare"
 	}
-	s.recordAudit(user, "admin", action, "/@private/"+in.Path, "/@shared/"+in.Owner+"/"+in.Path, clientIP(r))
+	s.recordAudit(user, "web", action, "/@private/"+in.Path, "/@shared/"+in.Owner+"/"+in.Path, clientIP(r))
 	writeJSON(w, 200, map[string]bool{"saved": true})
 }
 func ptrBool(v bool) *bool                           { return &v }
