@@ -140,19 +140,20 @@ const (
 )
 
 type Server struct {
-	cfg      *Config
-	root     string
-	rootReal string
-	global   *pace
-	stats    *tracker
-	live     atomic.Pointer[liveConfig]
-	confMu   sync.Mutex // serializes config file read/rewrite (reload vs save bans)
-	search   *searchIndex
-	mu       sync.Mutex
-	sessions map[string]session
-	bans     map[string]time.Time
-	fails    map[string]failRec
-	bfail    map[string]failRec
+	cfg           *Config
+	root          string
+	rootReal      string
+	global        *pace
+	stats         *tracker
+	live          atomic.Pointer[liveConfig]
+	confMu        sync.Mutex // serializes config file read/rewrite (reload vs save bans)
+	adminConfigMu sync.Mutex // serializes admin config save + reload transactions
+	search        *searchIndex
+	mu            sync.Mutex
+	sessions      map[string]session
+	bans          map[string]time.Time
+	fails         map[string]failRec
+	bfail         map[string]failRec
 }
 
 func newServer(cfg *Config) *Server {
@@ -409,6 +410,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/admin/reload":
 		s.handleAdminReload(w, r)
+		return
+	case "/api/admin/config":
+		s.handleAdminConfig(w, r)
 		return
 	case "/api/lanip":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {

@@ -2,21 +2,34 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
-func fatal(err error) {
-	fmt.Fprintln(os.Stderr, "webd-go:", err)
-	os.Exit(1)
-}
-
+func fatal(err error) { fmt.Fprintln(os.Stderr, "webd-go:", err); os.Exit(1) }
 func main() {
+	if command, ok, err := parseServiceArgs(os.Args[1:]); ok {
+		if err == nil {
+			err = runServiceCommand(command)
+		}
+		if err != nil {
+			fatal(err)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-service-run" {
+		if err := runServiceEntrypoint(os.Args[2:]); err != nil {
+			fatal(err)
+		}
+		return
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		if errors.Is(err, errHelp) {
@@ -24,90 +37,114 @@ func main() {
 		}
 		fatal(err)
 	}
+	if err = runServer(cfg, func(s *Server, stop func()) { runPlatform(cfg, s, accessURLs(cfg), stop) }); err != nil {
+		fatal(err)
+	}
+}
+
+type boundHTTP struct {
+	server    *http.Server
+	listener  net.Listener
+	tlsConfig *tls.Config
+}
+
+func runServer(cfg *Config, runUI func(*Server, func())) error {
 	initDebug(cfg)
-	dlog("startup: root=%s listen=%v users=%d guest=%s maxSpeed=%d maxConnSpeed=%d",
-		cfg.Root, cfg.Listen, len(cfg.Users), cfg.Guest, cfg.MaxSpeed, cfg.MaxConnSpeed)
-	startedAt := time.Now()
-	_ = os.MkdirAll(filepath.Join(cfg.Root, ".Trash"), 0755)
-	// Clean leftovers from a previous crash in the background so a huge or
-	// network-mounted share tree does not delay the listener. Only files older
-	// than this process start are removed, so an upload already in progress on
-	// this run can never be touched.
+	dlog("startup: root=%s listen=%v users=%d guest=%s maxSpeed=%d maxConnSpeed=%d", cfg.Root, cfg.Listen, len(cfg.Users), cfg.Guest, cfg.MaxSpeed, cfg.MaxConnSpeed)
+	started := time.Now()
+	if err := os.MkdirAll(filepath.Join(cfg.Root, ".Trash"), 0755); err != nil {
+		return err
+	}
 	go func() {
-		if n := cleanTempUploadsBefore(cfg.Root, startedAt); n > 0 {
-			fmt.Printf("webd-go: cleaned %d leftover upload temp file(s)\n", n)
+		if n := cleanTempUploadsBefore(cfg.Root, started); n > 0 {
 			dlog("cleaned %d leftover upload temp file(s)", n)
 		}
 	}()
-
 	srv := newServer(cfg)
 	srv.search.start()
 	go srv.stats.run()
-	var srvs []*http.Server
-	for _, spec := range cfg.Listen {
-		ln, err := net.Listen("tcp", normalizeListen(spec))
-		if err != nil {
-			fatal(err)
-		}
-		hs := &http.Server{Handler: srv, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
-		srvs = append(srvs, hs)
-		go func() {
-			if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
-				fmt.Fprintln(os.Stderr, "webd-go:", err)
-			}
-		}()
-		fmt.Printf("webd-go: listening on %s (root: %s)\n", ln.Addr(), cfg.Root)
-		dlog("listening on %s", ln.Addr())
-	}
 	done := make(chan struct{})
+	var listeners []boundHTTP
+	var manager *certManager
+	var err error
 	if cfg.WebDAV {
-		manager, err := newCertManager(cfg)
+		manager, err = newCertManager(cfg)
 		if err != nil {
-			fatal(fmt.Errorf("WebDAV TLS: %w", err))
+			srv.search.stop()
+			return fmt.Errorf("WebDAV TLS: %w", err)
 		}
 		if manager != nil {
 			go manager.watch(done)
 		}
-		handler := srv.webDAVHandler()
+	}
+	add := func(addr string, handler http.Handler, idle time.Duration, tm *tls.Config) error {
+		ln, e := net.Listen("tcp", normalizeListen(addr))
+		if e != nil {
+			return e
+		}
+		listeners = append(listeners, boundHTTP{server: &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: idle, TLSConfig: tm}, listener: ln, tlsConfig: tm})
+		return nil
+	}
+	for _, spec := range cfg.Listen {
+		if err = add(spec, srv, 60*time.Second, nil); err != nil {
+			break
+		}
+	}
+	if err == nil && cfg.WebDAV {
+		var tc *tls.Config
+		if manager != nil {
+			tc = manager.tlsConfig()
+		}
 		for _, spec := range cfg.WebDAVListen {
-			ln, err := net.Listen("tcp", normalizeListen(spec))
-			if err != nil {
-				fatal(err)
+			if err = add(spec, srv.webDAVHandler(), 120*time.Second, tc); err != nil {
+				break
 			}
-			hs := &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second}
-			srvs = append(srvs, hs)
-			go func() {
-				var err error
-				if manager != nil {
-					hs.TLSConfig = manager.tlsConfig()
-					err = hs.ServeTLS(ln, "", "")
-				} else {
-					err = hs.Serve(ln)
-				}
-				if err != nil && err != http.ErrServerClosed {
-					fmt.Fprintln(os.Stderr, "webd-go:", err)
-				}
-			}()
-			protocol := "http"
-			if manager != nil {
-				protocol = "https"
-			}
-			fmt.Printf("webd-go: WebDAV listening on %s://%s\n", protocol, ln.Addr())
-			dlog("WebDAV listening on %s://%s", protocol, ln.Addr())
 		}
 	}
-
-	stop := func() {
+	if err != nil {
 		close(done)
-		dlog("shutting down")
-		if srv.search != nil {
-			srv.search.stop()
+		for _, b := range listeners {
+			_ = b.listener.Close()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		for _, hs := range srvs {
-			_ = hs.Shutdown(ctx)
+		srv.search.stop()
+		return err
+	}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			close(done)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			for _, b := range listeners {
+				_ = b.server.Shutdown(ctx)
+			}
+			srv.search.stop()
+		})
+	}
+	for _, b := range listeners {
+		ln, hs := b.listener, b.server
+		go func() {
+			var e error
+			if hs.TLSConfig != nil {
+				e = hs.ServeTLS(ln, "", "")
+			} else {
+				e = hs.Serve(ln)
+			}
+			if e != nil && e != http.ErrServerClosed {
+				fmt.Fprintln(os.Stderr, "webd-go:", e)
+			}
+		}()
+		scheme := "http"
+		if hs.TLSConfig != nil {
+			scheme = "https"
+		}
+		if cfg.WebDAV {
+			dlog("listener started: %s://%s", scheme, ln.Addr())
+		} else {
+			fmt.Printf("webd-go: listening on %s (root: %s)\n", ln.Addr(), cfg.Root)
 		}
 	}
-	runPlatform(cfg, srv, accessURLs(cfg), stop)
+	runUI(srv, stop)
+	stop()
+	return nil
 }

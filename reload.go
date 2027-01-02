@@ -203,7 +203,13 @@ func (s *Server) ReloadConfig() (ReloadReport, error) {
 		rep.RestartOnly = append(rep.RestartOnly, "Webd.Hide 隐藏窗口")
 	}
 	if len(fresh.Shares) != len(s.cfg.Shares) {
-		rep.RestartOnly = append(rep.RestartOnly, "Webd.Share 共享映射")
+		rep.RestartOnly = append(rep.RestartOnly, "Webd.Share 共享映射数量")
+	}
+	for id, oldShare := range s.cfg.Shares {
+		if next, ok := fresh.Shares[id]; !ok || next.Root != oldShare.Root {
+			rep.RestartOnly = append(rep.RestartOnly, "Webd.Share "+id+" 物理目录")
+			break
+		}
 	}
 	if len(rep.RestartOnly) > 0 {
 		dlog("config reloaded; restart-only changes ignored: %s", strings.Join(rep.RestartOnly, ", "))

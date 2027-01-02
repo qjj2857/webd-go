@@ -135,7 +135,18 @@ Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/
 .\scripts\WebDAV.ps1 Disconnect -Drive W -Server dav.example.com -Port 9213
 ```
 
-已提供基础用户组、共享授权和管理员概览；私人空间、WebDAV 与网页的统一文件锁、操作审计、完整管理后台和百人负载验收仍未完成。不要把本阶段视为完整企业生产方案。
+管理员可在网页后台编辑用户、用户组成员、共享目录、授权和管理员名单。保存采用配置文件 SHA-256 版本校验并发冲突、`.bak` 备份和同目录原子替换；密码留空表示保留原密码，密码不会由概览 API 回传。配置写入只允许 HTTPS 或服务器本机连接。共享授权和账号保存后热重载；监听、共享物理目录等重启项会提示。请先复制备份配置，避免编辑器并行修改造成版本冲突。
+
+Windows 可在管理员 PowerShell 中安装服务（需提供配置文件绝对路径）：
+
+```powershell
+.\\webd-go.exe service-install -c C:\\webd\\webd.conf
+.\\webd-go.exe service-start
+.\\webd-go.exe service-stop
+.\\webd-go.exe service-uninstall
+```
+
+安装前先手工在当前交互账户下运行同一配置并验证。安装只登记服务，不会自动启动；服务默认使用 LocalSystem 账号。需要确保它能读取配置、共享磁盘、ACME 密钥环境和证书目录；映射网络盘符通常不可见，网络共享请用 UNC 路径并单独配置访问身份。安装/卸载由 Windows 服务控制管理器授权决定。私人空间、审计、历史版本、配额和百人负载验收仍未完成，不要把当前版本视为完整企业生产方案。
 
 ### 服务端行为
 

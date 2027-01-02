@@ -337,7 +337,8 @@ type multiFlag []string
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
-func loadConfig() (*Config, error) {
+func loadConfig() (*Config, error) { return loadConfigPath("") }
+func loadConfigPath(explicit string) (*Config, error) {
 	cfg := &Config{
 		Guest:  PermR | PermL,
 		Bans:   map[string]int64{},
@@ -360,7 +361,11 @@ func loadConfig() (*Config, error) {
 	fs.Var(&listens, "l", "listen address, repeatable")
 	fs.Var(&users, "u", "perms:user:pass, repeatable")
 	fs.Var(&hosts, "host", "extra trusted hostname for browser writes, repeatable")
-	if err := fs.Parse(os.Args[1:]); err != nil {
+	args := os.Args[1:]
+	if explicit != "" {
+		args = []string{"-c", explicit}
+	}
+	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
 	if showHelp {

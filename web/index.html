@@ -237,6 +237,8 @@ a.nm{display:block}
 .admin-overview{display:grid;grid-template-columns:1fr 1fr;gap:12px;max-height:min(55vh,520px);overflow:auto;margin:14px 0}
 .admin-section{min-width:0;border:1px solid var(--line);border-radius:8px;padding:12px;background:var(--card2)}
 .admin-section h4{font-size:13px;margin:0 0 8px;color:var(--text)}
+ .admin-config{width:100%;min-height:220px;resize:vertical;font:12px/1.5 ui-monospace,Consolas,monospace;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--card);color:var(--text)}
+ .admin-hint{font-size:12px;color:var(--muted);line-height:1.5;margin:8px 0}
 .admin-row,.admin-empty{padding:7px 0;border-top:1px solid var(--line);font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 @media(max-width:560px){.admin-overview{grid-template-columns:1fr;max-height:55vh}}
 .field{margin-bottom:14px}
@@ -543,12 +545,28 @@ async function openAdminPanel() {
   const dlg = el('div','dialog');
   dlg.appendChild(el('h3','dlg-title','管理概览'));
   const content = el('div','dlg-sub','正在读取管理数据…'); dlg.appendChild(content);
+  const editTitle=el('h4','','账号与共享配置（JSON）');dlg.appendChild(editTitle);
+  const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。保存会备份 webd.conf.bak。仅 HTTPS 或服务器本机连接可保存。');dlg.appendChild(hint);
+  const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
   const act = el('div','dlg-actions');
   const close = el('button','btn ghost','关闭');
-  const reload = el('button','btn primary','重载配置');
-  act.append(close, reload); dlg.appendChild(act);
+  const save = el('button','btn primary','保存权限配置');
+  const reload = el('button','btn ghost','重载配置');
+  act.append(close, reload, save); dlg.appendChild(act);
   const ref = openDialog(dlg);
   close.onclick = () => ref.close();
+  save.onclick = async () => {
+    save.disabled=true;
+    try {
+      const data=JSON.parse(editor.value);
+      data.version=window.adminConfigVersion;
+      const r=await fetch('/api/admin/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok)throw new Error(j.error||'保存失败');
+      toast('权限配置已保存并生效','ok');await load();
+    } catch(e) { toast(e.message||'保存失败','err'); }
+    finally {save.disabled=false;}
+  };
   reload.onclick = async () => {
     reload.disabled = true;
     try {
@@ -565,6 +583,8 @@ async function openAdminPanel() {
       const r = await fetch('/api/admin/overview', {cache:'no-store'});
       const j = await r.json().catch(()=>({}));
       if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
+      window.adminConfigVersion=j.config_version;
+      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[]},null,2);
       content.className = 'admin-overview'; content.innerHTML = '';
       const addSection = (title, rows) => {
         const section = el('section','admin-section');
