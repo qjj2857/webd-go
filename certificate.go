@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -190,6 +191,45 @@ func configDiskPath(cfg *Config) string {
 	return cfg.Path
 }
 
+func acmeHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 3 * time.Minute,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   90 * time.Second,
+			ResponseHeaderTimeout: 90 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		},
+	}
+}
+
+func transientACMEError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && (ne.Timeout() || ne.Temporary()) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, part := range []string{
+		"timeout", "timed out", "tls handshake", "connection reset",
+		"connection refused", "unexpected eof", "temporary failure",
+		"server misbehaving", "network is unreachable", "no such host",
+		"context deadline exceeded",
+	} {
+		if strings.Contains(s, part) {
+			return true
+		}
+	}
+	return false
+}
+
 func obtainAliyunCertificate(m *certManager) (*certificate.Resource, error) {
 	cfg := m.cfg
 	dns := alidns.NewDefaultConfig()
@@ -228,6 +268,7 @@ func obtainAliyunCertificate(m *certManager) (*certificate.Resource, error) {
 	}
 	user := &certUser{cfg.ACMEEmail, key, m.state.Registration}
 	opts := lego.NewConfig(user)
+	opts.HTTPClient = acmeHTTPClient()
 	if cfg.ACMEStaging {
 		opts.CADirURL = lego.LEDirectoryStaging
 	}
@@ -299,8 +340,16 @@ func newCertManager(cfg *Config) (*certManager, error) {
 		return nil, err
 	}
 	if m.active.Load() == nil {
-		if err = m.refresh(); err != nil {
-			return nil, err
+		for attempt := 1; attempt <= 3; attempt++ {
+			err = m.refresh()
+			if err == nil {
+				break
+			}
+			if attempt == 3 || !transientACMEError(err) {
+				return nil, err
+			}
+			dlog("TLS certificate issuance attempt %d/3 failed: %v; retrying in %ds", attempt, err, attempt*5)
+			time.Sleep(time.Duration(attempt*5) * time.Second)
 		}
 	}
 	return m, nil

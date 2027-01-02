@@ -159,3 +159,21 @@ func TestWebDAVManualTLS(t *testing.T) {
 	}
 	check(second)
 }
+
+func TestTransientACMEErrorDetection(t *testing.T) {
+	if !transientACMEError(errors.New("Get https://acme-v02.api.letsencrypt.org/directory: net/http: TLS handshake timeout")) {
+		t.Fatal("TLS handshake timeout not classified as transient")
+	}
+	if !transientACMEError(errors.New("Post authz: net/http: timeout awaiting response headers")) {
+		t.Fatal("response header timeout not classified as transient")
+	}
+	if transientACMEError(errors.New("missing AliDNS process credentials")) {
+		t.Fatal("missing credentials classified as transient")
+	}
+	if transientACMEError(errors.New("manual certificate does not cover WebDAV Host")) {
+		t.Fatal("configuration error classified as transient")
+	}
+	if c := acmeHTTPClient(); c.Timeout < 2*time.Minute || c.Transport == nil {
+		t.Fatal("ACME HTTP client timeout too short")
+	}
+}
