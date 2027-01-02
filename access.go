@@ -2,6 +2,7 @@ package main
 
 import (
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -50,7 +51,15 @@ func (s *Server) resolveShare(user, virtual string) (string, Perm, bool) {
 	if !allowed {
 		return "", 0, false
 	}
-	physical := path.Clean("/" + strings.TrimPrefix(share.Root, "/"))
+	physicalRoot := share.Root
+	if !filepath.IsAbs(physicalRoot) {
+		physicalRoot = filepath.Join(s.root, filepath.FromSlash(physicalRoot))
+	}
+	relRoot, err := filepath.Rel(s.root, physicalRoot)
+	if err != nil || relRoot == ".." || strings.HasPrefix(relRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relRoot) {
+		return "", 0, false
+	}
+	physical := filepath.ToSlash(relRoot)
 	if found && rest != "" {
 		physical = path.Join(physical, rest)
 	}

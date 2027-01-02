@@ -31,7 +31,7 @@ func TestSharePermissionsAndPathResolution(t *testing.T) {
 		t.Fatal("ungranted user received access")
 	}
 	physical, perms, ok := s.resolveShare("alice", "/eng/docs/file.docx")
-	if !ok || perms != PermR|PermL || physical != "/departments/engineering/docs/file.docx" {
+	if !ok || perms != PermR|PermL || physical != "departments/engineering/docs/file.docx" {
 		t.Fatalf("resolveShare = %q %q %v", physical, perms, ok)
 	}
 	if _, _, ok := s.resolveShare("alice", "/unknown/file"); ok {

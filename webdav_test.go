@@ -64,6 +64,58 @@ func TestWebDAVAuthAndBasicOperations(t *testing.T) {
 	}
 }
 
+func TestWebDAVShareRootAndIsolation(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "dept"), 0700)
+	_ = os.WriteFile(filepath.Join(root, "dept", "private.txt"), []byte("private"), 0600)
+	cfg := &Config{
+		Root: root, Guest: 0,
+		Users: []User{
+			{Name: "alice", Pass: "secret", Perms: PermR | PermL | PermU | PermM},
+			{Name: "bob", Pass: "secret", Perms: PermR | PermL | PermU | PermM},
+		},
+		Groups: map[string][]string{"engineering": {"alice"}},
+		Shares: map[string]Share{"eng": {Name: "Engineering", Root: "dept"}},
+		Grants: []Grant{{Share: "eng", Subject: "@engineering", Perms: PermR | PermL}},
+	}
+	s := newServer(cfg)
+	h := s.webDAVHandler()
+	rootFS := secureDAVFS{server: s, perms: PermR | PermL | PermU | PermM, user: "alice"}
+	rootFile := &davVirtualRoot{fs: rootFS}
+	rootEntries, rootErr := rootFile.Readdir(0)
+	if rootErr != nil || len(rootEntries) != 1 || rootEntries[0].Name() != "eng" {
+		t.Fatalf("virtual root entries=%v err=%v", rootEntries, rootErr)
+	}
+	if _, _, err := rootFS.resolved("/eng"); err != nil {
+		t.Fatalf("virtual share Stat: %v", err)
+	}
+	opened, err := rootFS.OpenFile(context.Background(), "/eng", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatalf("virtual share OpenFile: %v", err)
+	}
+	_ = opened.Close()
+	request := func(method, target, user string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		req.Header.Set("Depth", "1")
+		req.SetBasicAuth(user, "secret")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if w := request("PROPFIND", "/", "alice"); w.Code != 207 || !strings.Contains(w.Body.String(), "/eng/") {
+		t.Fatalf("authorized root listing: %d %s", w.Code, w.Body.String())
+	}
+	if w := request("PROPFIND", "/", "bob"); w.Code != 207 || strings.Contains(w.Body.String(), "/eng/") {
+		t.Fatalf("unauthorized root listing leaked share: %d %s", w.Code, w.Body.String())
+	}
+	if w := request("GET", "/eng/private.txt", "bob"); w.Code == 200 {
+		t.Fatal("unauthorized user read shared file")
+	}
+	if w := request("GET", "/eng/private.txt", "alice"); w.Code != 200 || w.Body.String() != "private" {
+		t.Fatalf("authorized user read: %d %q", w.Code, w.Body.String())
+	}
+}
+
 func TestWebDAVPermissionMapping(t *testing.T) {
 	root := t.TempDir()
 	_ = os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hello"), 0600)
