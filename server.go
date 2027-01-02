@@ -149,6 +149,7 @@ type Server struct {
 	confMu        sync.Mutex // serializes config file read/rewrite (reload vs save bans)
 	adminConfigMu sync.Mutex // serializes admin config save + reload transactions
 	versionMu     sync.Mutex
+	auditMu       sync.Mutex
 	search        *searchIndex
 	mu            sync.Mutex
 	sessions      map[string]session
@@ -415,6 +416,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/admin/config":
 		s.handleAdminConfig(w, r)
 		return
+	case "/api/admin/audit":
+		s.handleAdminAudit(w, r)
+		return
 	case "/api/versions":
 		s.handleVersions(w, r)
 		return
@@ -674,7 +678,7 @@ func (s *Server) resolve(p string, perm Perm) (rel, full string, code int) {
 	}
 	// .Trash and dot-files are private no matter how they are reached
 	// (direct URL, symlink or directory junction inside the root).
-	if isTrash(rel) || isTrash(rr) || isVersionStore(rel) || isVersionStore(rr) {
+	if isTrash(rel) || isTrash(rr) || isVersionStore(rel) || isVersionStore(rr) || isStateStore(rel) || isStateStore(rr) {
 		dlog("reject path %q: trash is private", p)
 		return "", "", 400
 	}
@@ -685,6 +689,13 @@ func (s *Server) resolve(p string, perm Perm) (rel, full string, code int) {
 	return rel, full, 0
 }
 
+func isStateStore(rel string) bool {
+	first := strings.Split(filepath.ToSlash(rel), "/")[0]
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(first, ".webd-state")
+	}
+	return first == ".webd-state"
+}
 func isVersionStore(rel string) bool {
 	first := strings.Split(filepath.ToSlash(rel), "/")[0]
 	if runtime.GOOS == "windows" {
@@ -1268,6 +1279,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		dlog("upload %s size=%d offset=%d enc=%q overwrite=%v ip=%s", rel, st.Size(), offset, r.URL.Query().Get("enc"), targetExists, clientIP(r))
 	}
 	s.searchChanged(rel)
+	s.recordAudit(user, "web", "upload", up.virtual, "", clientIP(r))
 	w.WriteHeader(200)
 }
 
@@ -1446,7 +1458,7 @@ func (z *zipWalker) walk(dir, entryPrefix, relPrefix string) error {
 			}
 			full, rr = rp, r
 		}
-		if isTrash(rel) || isTrash(rr) || ((hiddenPath(rel) || hiddenPath(rr)) && !z.perm.Has(PermS)) {
+		if isTrash(rel) || isTrash(rr) || isVersionStore(rel) || isVersionStore(rr) || isStateStore(rel) || isStateStore(rr) || ((hiddenPath(rel) || hiddenPath(rr)) && !z.perm.Has(PermS)) {
 			continue
 		}
 		info, err := os.Stat(full)
@@ -1536,6 +1548,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dlog("mkdir %s ip=%s", rel, clientIP(r))
+		s.recordAudit(user, "web", "mkdir", up.virtual, "", clientIP(r))
 		s.searchChanged(rel)
 		w.WriteHeader(200)
 
@@ -1613,6 +1626,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dlog("rename %s -> %s ip=%s", rel, drel, clientIP(r))
+		s.recordAudit(user, "web", "rename", up.virtual, dup.virtual, clientIP(r))
 		s.searchChanged(rel, drel)
 		w.WriteHeader(200)
 
@@ -1628,6 +1642,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dlog("delete %s -> %s ip=%s", rel, trashRel, clientIP(r))
+		s.recordAudit(user, "web", "delete", up.virtual, trashRel, clientIP(r))
 		s.searchChanged(rel)
 		writeJSON(w, 200, map[string]string{"trashed": trashRel})
 	}

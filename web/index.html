@@ -548,6 +548,7 @@ async function openAdminPanel() {
   const editTitle=el('h4','','账号与共享配置（JSON）');dlg.appendChild(editTitle);
   const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。version_days 使用共享 ID 或 root 作为键，数值单位为天，0 表示关闭。保存会备份 webd.conf.bak。仅 HTTPS 或服务器本机连接可保存。');dlg.appendChild(hint);
   const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
+  const auditBox=el('section','admin-section');auditBox.appendChild(el('h4','','最近文件操作审计'));const auditRows=el('div','admin-rows');auditBox.appendChild(auditRows);dlg.appendChild(auditBox);
   const act = el('div','dlg-actions');
   const close = el('button','btn ghost','关闭');
   const save = el('button','btn primary','保存权限配置');
@@ -585,6 +586,7 @@ async function openAdminPanel() {
       if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
       window.adminConfigVersion=j.config_version;
       editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],version_days:j.version_days||{}},null,2);
+      await loadAudit();
       content.className = 'admin-overview'; content.innerHTML = '';
       const addSection = (title, rows) => {
         const section = el('section','admin-section');
@@ -602,6 +604,7 @@ async function openAdminPanel() {
       content.className = 'dlg-err'; content.textContent = e.message || '读取管理数据失败';
     }
   }
+  async function loadAudit(){try{const r=await fetch('/api/admin/audit?limit=100',{cache:'no-store'});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'审计读取失败');auditRows.innerHTML='';for(const x of j.records||[]){auditRows.appendChild(el('div','admin-row',`${new Date(x.time).toLocaleString()} · ${x.user||'访客'} · ${x.source} · ${x.action} · ${x.path}${x.destination?' → '+x.destination:''} · ${x.ip||''}`))}if(!j.records?.length)auditRows.appendChild(el('div','admin-empty','暂无审计记录'))}catch(e){auditRows.textContent=e.message||'审计读取失败'}}
   await load();
 }
 function updateAuthUI() {

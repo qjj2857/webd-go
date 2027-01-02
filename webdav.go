@@ -108,7 +108,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			}
 		}
 		requestDAV := *dav
-		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user}
+		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user, ip: clientIP(r)}
 		if r.Method == "PUT" {
 			tracked := &trackedBody{ReadCloser: r.Body}
 			r = r.Clone(context.WithValue(r.Context(), uploadBodyKey{}, tracked))
@@ -119,6 +119,9 @@ func (s *Server) webDAVHandler() http.Handler {
 		if r.Method == "PROPFIND" && (r.Header.Get("Depth") == "" || strings.EqualFold(r.Header.Get("Depth"), "infinity")) {
 			r = r.Clone(r.Context())
 			r.Header.Set("Depth", "1")
+		}
+		if r.Method == "COPY" {
+			r = r.WithContext(context.WithValue(r.Context(), davAuditActionKey{}, "copy"))
 		}
 		requestDAV.ServeHTTP(w, r)
 	})
@@ -137,6 +140,7 @@ type secureDAVFS struct {
 	server *Server
 	perms  Perm
 	user   string
+	ip     string
 }
 
 func (fs secureDAVFS) resolved(name string) (string, string, error) {
@@ -161,7 +165,11 @@ func (fs secureDAVFS) Mkdir(ctx context.Context, name string, mode os.FileMode) 
 	if !validWinName(path.Base(rel)) {
 		return os.ErrInvalid
 	}
-	return os.Mkdir(full, mode.Perm())
+	if err := os.Mkdir(full, mode.Perm()); err != nil {
+		return err
+	}
+	fs.server.recordAudit(fs.user, "webdav", "mkdir", name, "", fs.ip)
+	return nil
 }
 
 func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode os.FileMode) (webdav.File, error) {
@@ -207,7 +215,11 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 		return nil, err
 	}
 	body, _ := ctx.Value(uploadBodyKey{}).(*trackedBody)
-	return &davUploadFile{File: f, fs: fs, rel: rel, virtual: name, full: full, temp: tmp, body: body}, nil
+	action, _ := ctx.Value(davAuditActionKey{}).(string)
+	if action == "" {
+		action = "upload"
+	}
+	return &davUploadFile{File: f, fs: fs, rel: rel, virtual: name, full: full, temp: tmp, body: body, auditAction: action}, nil
 }
 
 type davFileInfo struct {
@@ -289,6 +301,7 @@ func (f *davReadDirFile) Readdir(count int) ([]os.FileInfo, error) {
 }
 
 type uploadBodyKey struct{}
+type davAuditActionKey struct{}
 
 type trackedBody struct {
 	io.ReadCloser
@@ -319,6 +332,7 @@ type davUploadFile struct {
 	virtual         string
 	body            *trackedBody
 	writeErr        error
+	auditAction     string
 }
 
 func (f *davUploadFile) Write(b []byte) (int, error) {
@@ -374,6 +388,7 @@ func (f *davUploadFile) Close() error {
 		}
 		return err
 	}
+	f.fs.server.recordAudit(f.fs.user, "webdav", f.auditAction, f.virtual, "", f.fs.ip)
 	return nil
 }
 
@@ -385,9 +400,11 @@ func (fs secureDAVFS) RemoveAll(ctx context.Context, name string) error {
 	if _, err := os.Lstat(full); err != nil {
 		return err
 	}
-	if _, _, err := fs.server.moveToTrash(full, rel); err != nil {
+	_, trash, err := fs.server.moveToTrash(full, rel)
+	if err != nil {
 		return err
 	}
+	fs.server.recordAudit(fs.user, "webdav", "delete", name, trash, fs.ip)
 	return nil
 }
 
@@ -408,7 +425,11 @@ func (fs secureDAVFS) Rename(ctx context.Context, oldName, newName string) error
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return os.Rename(oldFull, newFull)
+	if err := os.Rename(oldFull, newFull); err != nil {
+		return err
+	}
+	fs.server.recordAudit(fs.user, "webdav", "move", oldName, newName, fs.ip)
+	return nil
 }
 
 func (fs secureDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {

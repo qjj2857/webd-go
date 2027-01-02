@@ -445,5 +445,6 @@ func (s *Server) handleVersionRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.searchChanged(p.rel)
+	s.recordAudit(user, "web", "restore", p.virtual, "", clientIP(r))
 	writeJSON(w, 200, map[string]bool{"restored": true})
 }
