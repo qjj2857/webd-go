@@ -541,13 +541,34 @@ function unsavedDialog() {
 }
 
 /* ---------- auth UI ---------- */
+function parseUserCSV(text){
+  text=text.replace(/^\uFEFF/,'');
+  const rows=[];let row=[],field='',quoted=false,closedQuote=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(quoted){if(c==='"'&&text[i+1]==='"'){field+='"';i++;}else if(c==='"'){quoted=false;closedQuote=true;}else field+=c;continue;}
+    if(c==='"'){if(field||closedQuote)throw Error('CSV 引号位置无效');quoted=true;continue;}
+    if(c===','){row.push(field);field='';closedQuote=false;continue;}
+    if(c==='\n'||c==='\r'){if(c==='\r'&&text[i+1]==='\n')i++;row.push(field);field='';closedQuote=false;if(row.some(x=>x!==''))rows.push(row);row=[];continue;}
+    if(closedQuote&&!/\s/.test(c))throw Error('CSV 闭引号后存在额外字符');if(!closedQuote)field+=c;
+  }
+  if(quoted)throw Error('CSV 引号未闭合');row.push(field);if(row.some(x=>x!==''))rows.push(row);if(!rows.length)throw Error('CSV 没有用户记录');
+  const header=rows[0].map(x=>x.trim().toLowerCase()),hasHeader=header[0]==='username';
+  if(hasHeader){if(header.length<2||header.length>3||new Set(header).size!==header.length||header.some(k=>!k||!['username','password','perms'].includes(k))||!header.includes('perms'))throw Error('CSV 表头必须是 username,password,perms（password 可省略）');rows.shift();}
+  const out=[],seen=new Set();for(let i=0;i<rows.length;i++){const r=rows[i],line=i+(hasHeader?2:1);if(hasHeader?r.length!==header.length:(r.length!==3&&r.length!==2))throw Error(`第 ${line} 行列数与表头不符`);
+    const username=(hasHeader?r[header.indexOf('username')]:r[0])?.trim(),password=hasHeader?(header.includes('password')?r[header.indexOf('password')]:''):(r.length===3?r[1]:''),perms=(hasHeader?r[header.indexOf('perms')]:(r.length===3?r[2]:r[1])).trim();
+    if(!username||username.length>64||/[\s:"/\\#]/.test(username))throw Error(`第 ${line} 行用户名无效`);if(seen.has(username))throw Error(`CSV 中用户名重复：${username}`);seen.add(username);if(password.length>1024)throw Error(`用户 ${username} 的密码过长`);if(perms&&perms!=='0'&&(!/^[rlumSD]+$/.test(perms)||new Set(perms).size!==perms.length))throw Error(`用户 ${username} 的权限无效`);out.push({username,password,perms});}
+  if(!out.length)throw Error('CSV 没有用户记录');return out;
+}
 async function openAdminPanel() {
   const dlg = el('div','dialog');
   dlg.appendChild(el('h3','dlg-title','管理概览'));
   const content = el('div','dlg-sub','正在读取管理数据…'); dlg.appendChild(content);
   const editTitle=el('h4','','账号与共享配置（JSON）');dlg.appendChild(editTitle);
   const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。private 启用私人空间；trash_days 和 version_days 单位为天，0 表示不自动清理。browser_title 配置浏览器标签文字，brand_text 配置左上角文字。保存会备份当前配置文件。');dlg.appendChild(hint);
-  const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
+  const csvTools=el('div','dlg-actions');csvTools.style.justifyContent='flex-start';const csvImport=el('button','btn ghost','导入用户 CSV');const csvExport=el('button','btn ghost','导出用户 CSV');const csvFile=el('input');csvFile.type='file';csvFile.accept='.csv,text/csv';csvFile.hidden=true;csvTools.append(csvImport,csvExport,csvFile);dlg.appendChild(csvTools);const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
+  csvImport.onclick=()=>csvFile.click();csvFile.onchange=async()=>{const file=csvFile.files?.[0];csvFile.value='';if(!file)return;try{if(file.size>1048576)throw Error('CSV 文件不能超过 1 MiB');const text=(await file.text()).replace(/^\\uFEFF/,'');const rows=parseUserCSV(text);const data=JSON.parse(editor.value);const byName=new Map(data.users.map(u=>[u.name,u]));for(const row of rows){const old=byName.get(row.username);if(old){if(row.password)old.password=row.password;if(row.perms)old.perms=row.perms;}else{if(!row.password)throw Error(`新用户 ${row.username} 必须填写密码`);data.users.push({name:row.username,password:row.password,perms:row.perms||'rlu'});byName.set(row.username,data.users.at(-1));}}editor.value=JSON.stringify(data,null,2);toast(`已导入 ${rows.length} 条用户记录；请检查后保存`,'ok');}catch(e){toast(e.message||'CSV 导入失败','err')}};
+  csvExport.onclick=()=>{try{const data=JSON.parse(editor.value);const q=v=>'"'+String(v??'').replaceAll('"','""')+'"';const csv=['username,perms',...data.users.map(u=>[q(u.name),q(u.perms)].join(','))].join('\\r\\n')+'\\r\\n';const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\uFEFF',csv],{type:'text/csv;charset=utf-8'}));a.download='webd-users.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}catch(e){toast(e.message||'无法导出用户','err')}};
   const auditBox=el('section','admin-section');auditBox.appendChild(el('h4','','最近文件操作审计'));const auditRows=el('div','admin-rows');auditBox.appendChild(auditRows);dlg.appendChild(auditBox);
   const act = el('div','dlg-actions');
   const close = el('button','btn ghost','关闭');
