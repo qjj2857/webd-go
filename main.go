@@ -65,10 +65,13 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 	var listeners []boundHTTP
 	var manager *certManager
 	var err error
-	if cfg.WebDAV {
+	if cfg.WebDAV || len(cfg.HTTPSListen) > 0 {
 		manager, err = newCertManager(cfg)
 		if err != nil {
-			return fmt.Errorf("WebDAV TLS: %w", err)
+			return fmt.Errorf("TLS certificate setup: %w", err)
+		}
+		if len(cfg.HTTPSListen) > 0 && manager == nil {
+			return fmt.Errorf("Webd.HTTPS.Listen requires TLS certificate or ACME configuration")
 		}
 		if manager != nil {
 			go manager.watch(done)
@@ -95,6 +98,22 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 		handler := srv.webDAVHandler()
 		for _, spec := range cfg.WebDAVListen {
 			if err = add(spec, handler, 120*time.Second, tc); err != nil {
+				break
+			}
+		}
+	}
+	if err == nil && len(cfg.HTTPSListen) > 0 {
+		var tc *tls.Config
+		if manager != nil {
+			tc = manager.tlsConfig()
+		}
+		var davHandler http.Handler
+		if cfg.WebDAV {
+			davHandler = srv.webDAVHandler()
+		}
+		handler := httpsMux(srv, davHandler, cfg.HTTPSWebDAVHosts)
+		for _, spec := range cfg.HTTPSListen {
+			if err = add(spec, handler, 60*time.Second, tc); err != nil {
 				break
 			}
 		}

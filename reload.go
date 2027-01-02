@@ -226,7 +226,10 @@ func (s *Server) ReloadConfig() (ReloadReport, error) {
 		rep.RestartOnly = append(rep.RestartOnly, "Webd.Root 共享目录")
 	}
 	if !sameStrings(fresh.Listen, s.cfg.Listen) {
-		rep.RestartOnly = append(rep.RestartOnly, "Webd.Listen 监听地址")
+		rep.RestartOnly = append(rep.RestartOnly, "Webd.Listen HTTP 监听地址")
+	}
+	if !sameStrings(fresh.HTTPSListen, s.cfg.HTTPSListen) || !sameStrings(fresh.HTTPSWebDAVHosts, s.cfg.HTTPSWebDAVHosts) {
+		rep.RestartOnly = append(rep.RestartOnly, "Webd.HTTPS 监听或域名分流")
 	}
 	if fresh.WebDAV != s.cfg.WebDAV || !sameStrings(fresh.WebDAVListen, s.cfg.WebDAVListen) || fresh.WebDAVTLSCert != s.cfg.WebDAVTLSCert || fresh.WebDAVTLSKey != s.cfg.WebDAVTLSKey {
 		rep.RestartOnly = append(rep.RestartOnly, "Webd.WebDAV 监听和证书路径")

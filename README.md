@@ -118,14 +118,18 @@
 ```conf
 Webd.WebDAV true
 Webd.WebDAV.Listen 9213
+# 网页和管理 API 可另开统一 HTTPS 监听，端口可配置，不固定为 443
+# Webd.HTTPS.Listen 0.0.0.0:8443
+# 同一 TLS 端口可按 Host 将 DAV 请求分流到 WebDAV
+# Webd.HTTPS.WebDAVHost dav.example.com
 # TLS 两项都配置时 WebDAV 使用 HTTPS；手动 PEM 与下方的自动申请二选一
 Webd.WebDAV.TLSCert "cert/fullchain.pem"
 Webd.WebDAV.TLSKey "cert/privatekey.pem"
 ```
 
-`Webd.WebDAV` 默认关闭；未指定 `Webd.WebDAV.Listen` 时默认监听 `9213`。证书相对路径以 `web-go.conf`（或 `-c` 指定配置文件）所在目录为基准。HTTPS 端口由 `Webd.WebDAV.Listen` 设置，可配置 `8443` 等端口，不固定为 443。Windows 可尝试映射 `https://服务器:端口/`（证书需由客户端现有信任链认可）；尚未完成 Windows 10/11 原生客户端与 Office 的实机验收。Windows WebClient 默认文件大小限制和大目录行为仍由客户端决定；超限文件使用网页端。
+`Webd.WebDAV` 默认关闭；未指定 `Webd.WebDAV.Listen` 时默认监听 `9213`。证书相对路径以 `web-go.conf`（或 `-c` 指定配置文件）所在目录为基准。WebDAV 独立 HTTPS 端口由 `Webd.WebDAV.Listen` 配置；网页和管理 API HTTPS 入口由 `Webd.HTTPS.Listen` 配置。两者都可配置端口，不固定为 443。Windows 可尝试映射 `https://服务器:端口/`（证书需由客户端现有信任链认可）；尚未完成 Windows 10/11 原生客户端与 Office 的实机验收。Windows WebClient 默认文件大小限制和大目录行为仍由客户端决定；超限文件使用网页端。
 
-手动 PEM 每分钟重新加载，文件不匹配或过期时保留旧证书。自动模式请参考 [webd.conf.example](webd.conf.example) 的 Webd.ACME 配置。使用受限域名的阿里云 RAM 账号，仅向服务进程提供环境变量，不要将密钥放入配置文件、启动参数或日志。服务启动时若无可用证书，必须先成功签发才能启动 WebDAV。每 12 小时检查，在剩余有效期少于总时长三分之一或 30 天（取较小值）时续期。更改域名、账户设置或监听地址需重启。测试环境和正式环境分开存储，切换 Windows 运行账户前需考虑 DPAPI 账户绑定。自动模式只用于 WebDAV，不会将网页监听自动改成 HTTPS。尚未实测公网签发。
+手动 PEM 每分钟重新加载，文件不匹配或过期时保留旧证书。自动模式请参考 [webd.conf.example](webd.conf.example) 的 Webd.ACME 配置。使用受限域名的阿里云 RAM 账号，仅向服务进程提供环境变量，不要将密钥放入配置文件、启动参数或日志。服务启动时若无可用证书，必须先成功签发才能启动 WebDAV。每 12 小时检查，在剩余有效期少于总时长三分之一或 30 天（取较小值）时续期。更改域名、账户设置或监听地址需重启。测试环境和正式环境分开存储，切换 Windows 运行账户前需考虑 DPAPI 账户绑定。自动模式可用于 WebDAV 和 `Webd.HTTPS.Listen`。统一入口承载的所有域名必须包含在 `Webd.ACME.Domains`。管理员分别配置 `Webd.Listen` HTTP 和 `Webd.HTTPS.Listen` HTTPS；证书不可用时 HTTPS 启动失败，不会自动回退。`Webd.HTTPS.WebDAVHost` 可将同端口的指定 Host 分流至 WebDAV，其他 Host 服务网页和管理 API。尚未实测公网签发。
 
 Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/WebDAV.ps1)。默认只读检查，映射时由 Windows 提示输入密码。脚本不会启动服务、修改注册表或安装证书。若 WebClient 未运行，请由本机管理员确认策略。断开时仅处理与指定服务器匹配的网络盘。
 

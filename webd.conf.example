@@ -24,16 +24,21 @@ Webd.Listen 9212
 # Webd.WebDAV true
 # Webd.WebDAV.Listen 9213
 # Webd.WebDAV.Listen 0.0.0.0:8443  # HTTPS 端口可配置，不固定为 443
+# 网页与管理 API 统一 HTTPS 入口；管理员分别配置 HTTP Webd.Listen 和此 HTTPS listener。
+# Webd.HTTPS.Listen 0.0.0.0:8444
+# 可将同端口的指定 Host 分流到 WebDAV，其余 Host 仍由网页服务处理。
+# Webd.HTTPS.WebDAVHost dav.example.com
 
 # 配置证书和私钥后 WebDAV 监听使用 HTTPS；两项必须同时配置。
-# 相对路径相对于 webd.conf 所在目录。证书可使用 PEM fullchain。
+# 相对路径相对于当前配置文件（默认 web-go.conf）所在目录。证书可使用 PEM fullchain。
 # Webd.WebDAV.TLSCert "cert/fullchain.pem"
 # Webd.WebDAV.TLSKey "cert/privatekey.pem"
 # 手动 PEM 每分钟重新加载；私钥请放在共享目录之外。
 # 或使用 Let's Encrypt + 阿里云 DNS-01（与上述手动配置互斥）。
 # 配置目录必须在共享根之外；域名用小写 ASCII，以空格分隔。
 # 进程环境提供 WEBD_ALI_ACCESS_KEY_ID、WEBD_ALI_ACCESS_KEY_SECRET，切勿写入配置。
-# Webd.ACME.Domains dav.example.com *.example.com
+# ACME 域名覆盖 WebDAV 和 HTTPS 统一入口上的所有 HTTPS Host。
+# Webd.ACME.Domains files.example.com admin.example.com dav.example.com *.example.com
 # Webd.ACME.Email ops@example.com
 # Webd.ACME.Staging true
 # 仅当已阅读并同意 Let's Encrypt 服务协议后才启用下一项。
