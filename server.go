@@ -853,7 +853,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"path": "/" + clean + "/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": entries})
 		return
 	}
-	if len(liveShares) > 0 || live.private {
+	if len(liveShares) > 0 {
 		cleanQp, valid := normalizeVirtualPath(qp)
 		if !valid {
 			httpPathErr(w, 400)
