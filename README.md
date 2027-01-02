@@ -127,6 +127,14 @@ Webd.WebDAV.TLSKey "cert/privatekey.pem"
 
 手动 PEM 每分钟重新加载，文件不匹配或过期时保留旧证书。自动模式请参考 [webd.conf.example](webd.conf.example) 的 Webd.ACME 配置。使用受限域名的阿里云 RAM 账号，仅向服务进程提供环境变量，不要将密钥放入配置文件、启动参数或日志。服务启动时若无可用证书，必须先成功签发才能启动 WebDAV。每 12 小时检查，在剩余有效期少于总时长三分之一或 30 天（取较小值）时续期。更改域名、账户设置或监听地址需重启。测试环境和正式环境分开存储，切换 Windows 运行账户前需考虑 DPAPI 账户绑定。自动模式只用于 WebDAV，不会将网页监听自动改成 HTTPS。尚未实测公网签发。
 
+Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/WebDAV.ps1)。默认只读检查，映射时由 Windows 提示输入密码。脚本不会启动服务、修改注册表或安装证书。若 WebClient 未运行，请由本机管理员确认策略。断开时仅处理与指定服务器匹配的网络盘。
+
+```powershell
+.\scripts\WebDAV.ps1 Check
+.\scripts\WebDAV.ps1 Map -Drive W -Server dav.example.com -Port 9213 -User alice
+.\scripts\WebDAV.ps1 Disconnect -Drive W -Server dav.example.com -Port 9213
+```
+
 已提供基础用户组、共享授权和管理员概览；私人空间、WebDAV 与网页的统一文件锁、操作审计、完整管理后台和百人负载验收仍未完成。不要把本阶段视为完整企业生产方案。
 
 ### 服务端行为
