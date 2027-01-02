@@ -7,3 +7,4 @@ webd.log
 *.exe
 dist/
 .Trash/
+.piora/
