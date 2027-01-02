@@ -416,10 +416,11 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 func loadConfig() (*Config, error) { return loadConfigPath("") }
 func loadConfigPath(explicit string) (*Config, error) {
 	cfg := &Config{
-		Guest:  PermR | PermL,
-		Bans:   map[string]int64{},
-		Groups: map[string][]string{},
-		Shares: map[string]Share{},
+		Guest:           PermR | PermL,
+		AllowRootUpload: true,
+		Bans:            map[string]int64{},
+		Groups:          map[string][]string{},
+		Shares:          map[string]Share{},
 	}
 	fs := flag.NewFlagSet("webd-go", flag.ContinueOnError)
 	var confPath, root, guest, browser string
@@ -432,8 +433,8 @@ func loadConfigPath(explicit string) (*Config, error) {
 	fs.BoolVar(&hide, "h", false, "hide window and tray icon (kept for webd compatibility)")
 	fs.BoolVar(&debug, "debug", false, "enable debug logging")
 	fs.BoolVar(&showHelp, "help", false, "show this help and exit")
-	fs.BoolVar(&allowRootUpload, "allowrootupload", false, "allow uploading files directly into the share root (blocked by default)")
-	fs.BoolVar(&noRootUpload, "norootupload", false, "deprecated: root uploads are blocked by default; kept for compatibility")
+	fs.BoolVar(&allowRootUpload, "allowrootupload", false, "allow uploading files directly into the share root (enabled by default)")
+	fs.BoolVar(&noRootUpload, "norootupload", false, "deprecated: retained for compatibility")
 	fs.Var(&listens, "l", "listen address, repeatable")
 	fs.Var(&users, "u", "perms:user:pass, repeatable")
 	fs.Var(&hosts, "host", "extra trusted hostname for browser writes, repeatable")
@@ -487,18 +488,16 @@ func loadConfigPath(explicit string) (*Config, error) {
 		ov.listenSet = true
 		ov.listens = append([]string(nil), listens...)
 	}
-	if cfg.Root == "" {
-		// Default share root is the "web" subdirectory next to the working directory.
+	rootSpecified := cfg.Root != ""
+	if !rootSpecified {
 		cfg.Root = "web"
-		if err := os.MkdirAll(cfg.Root, 0755); err != nil {
-			return nil, fmt.Errorf("create default root: %w", err)
-		}
 	}
 	if cfg.WebDAV && len(cfg.WebDAVListen) == 0 {
 		cfg.WebDAVListen = []string{"9213"}
 	}
 	if root != "" {
 		cfg.Root = root
+		rootSpecified = false
 		ov.rootSet = true
 		ov.root = root
 	}
@@ -551,6 +550,24 @@ func loadConfigPath(explicit string) (*Config, error) {
 		cfg.Path = "web-go.conf"
 	}
 
+	configPath := cfg.Path
+	if !filepath.IsAbs(configPath) {
+		if absolute, err := filepath.Abs(configPath); err == nil {
+			configPath = absolute
+		}
+	}
+	if rootSpecified && !filepath.IsAbs(cfg.Root) {
+		cfg.Root = filepath.Join(filepath.Dir(configPath), cfg.Root)
+	} else if !rootSpecified && !filepath.IsAbs(cfg.Root) {
+		absRoot, absErr := filepath.Abs(cfg.Root)
+		if absErr != nil {
+			return nil, absErr
+		}
+		cfg.Root = absRoot
+		if err := os.MkdirAll(cfg.Root, 0755); err != nil {
+			return nil, fmt.Errorf("create default root: %w", err)
+		}
+	}
 	abs, err := filepath.Abs(cfg.Root)
 	if err != nil {
 		return nil, err
@@ -568,10 +585,11 @@ func loadConfigPath(explicit string) (*Config, error) {
 // restart-only settings are ignored by the reload anyway.
 func loadConfigForReload(data []byte, ov cliOverrides) (*Config, error) {
 	cfg := &Config{
-		Guest:  PermR | PermL,
-		Bans:   map[string]int64{},
-		Groups: map[string][]string{},
-		Shares: map[string]Share{},
+		Guest:           PermR | PermL,
+		AllowRootUpload: true,
+		Bans:            map[string]int64{},
+		Groups:          map[string][]string{},
+		Shares:          map[string]Share{},
 	}
 	if err := loadConfigReader(cfg, bytes.NewReader(data)); err != nil {
 		return nil, err

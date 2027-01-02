@@ -21,9 +21,35 @@ func isPrivateStore(rel string) bool {
 func internalStore(rel string) bool {
 	return isTrash(rel) || isPrivateStore(rel) || isVersionStore(rel) || isStateStore(rel)
 }
+func privateUserDirName(user string) bool {
+	return user != "" && user != "." && user != ".." && !strings.ContainsAny(user, `/\\`) && validWinName(user)
+}
 func (s *Server) privateRoot(user string) string {
+	return filepath.Join(s.root, ".webd-private", user)
+}
+func (s *Server) legacyPrivateRoot(user string) string {
 	sum := sha256.Sum256([]byte(user))
 	return filepath.Join(s.root, ".webd-private", hex.EncodeToString(sum[:]))
+}
+func (s *Server) migratePrivateRoot(user string) error {
+	root := s.privateRoot(user)
+	legacy := s.legacyPrivateRoot(user)
+	if filepath.Clean(root) == filepath.Clean(legacy) {
+		return nil
+	}
+	if _, err := os.Lstat(root); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	st, err := os.Lstat(legacy)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !st.IsDir() || isReparsePoint(st) {
+		return os.ErrPermission
+	}
+	return os.Rename(legacy, root)
 }
 func (l *liveConfig) knownUser(user string) bool {
 	return user != "" && slices.ContainsFunc(l.users, func(u User) bool { return u.Name == user })
@@ -175,8 +201,14 @@ func (s *Server) resolvePrivatePath(user, clean string, base Perm) (userPath, in
 	if base == 0 {
 		return userPath{}, 403
 	}
+	if !privateUserDirName(target) {
+		return userPath{}, 404
+	}
 	if hiddenPath(rest) && !base.Has(PermS) {
 		return userPath{}, 404
+	}
+	if err := s.migratePrivateRoot(target); err != nil {
+		return userPath{}, 500
 	}
 	root := s.privateRoot(target)
 	rootRel := ".webd-private/" + filepath.Base(root)
