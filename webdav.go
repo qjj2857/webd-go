@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -64,28 +65,45 @@ func (s *Server) webDAVHandler() http.Handler {
 				return
 			}
 		}
-		if r.Method == "PROPFIND" || r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" {
-			if !perm.Has(PermL) && r.Method == "PROPFIND" {
-				http.Error(w, "forbidden", http.StatusForbidden)
+		var required Perm
+		switch r.Method {
+		case "OPTIONS":
+		case "GET", "HEAD":
+			required = PermR
+		case "PROPFIND":
+			required = PermL
+		case "PUT", "MKCOL", "LOCK", "UNLOCK", "PROPPATCH":
+			required = PermU
+		case "DELETE":
+			required = PermM
+		case "MOVE", "COPY":
+			required = PermM | PermU
+			if r.Method == "COPY" {
+				required |= PermR | PermL
+			}
+		default:
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		if perm&required != required {
+			http.Error(w, "forbidden", 403)
+			return
+		}
+		shared := len(s.liveCfg().shares) > 0
+		if required&(PermM|PermU) != 0 && davProtectedRoot(r.URL.Path, shared) {
+			http.Error(w, "protected root", 403)
+			return
+		}
+		if r.Method == "MOVE" || r.Method == "COPY" {
+			dst, err := url.Parse(r.Header.Get("Destination"))
+			if err != nil || !strings.HasPrefix(dst.Path, "/") {
+				http.Error(w, "invalid destination", 400)
 				return
 			}
-			if (r.Method == "GET" || r.Method == "HEAD") && !perm.Has(PermR) {
-				http.Error(w, "forbidden", http.StatusForbidden)
-				return
-			}
-		} else if r.Method == "PUT" || r.Method == "MKCOL" || r.Method == "LOCK" {
-			if !perm.Has(PermU) {
-				http.Error(w, "forbidden", http.StatusForbidden)
-				return
-			}
-		} else if r.Method == "DELETE" || r.Method == "MOVE" || r.Method == "COPY" || r.Method == "UNLOCK" || r.Method == "PROPPATCH" {
-			if r.Method == "PROPPATCH" {
-				if !perm.Has(PermU) {
-					http.Error(w, "forbidden", http.StatusForbidden)
-					return
-				}
-			} else if !perm.Has(PermM) {
-				http.Error(w, "forbidden", http.StatusForbidden)
+			srcPath := strings.ToLower(path.Clean(r.URL.Path))
+			dstPath := strings.ToLower(path.Clean(dst.Path))
+			if davProtectedRoot(dst.Path, shared) || strings.HasPrefix(srcPath+"/", dstPath+"/") || strings.HasPrefix(dstPath+"/", srcPath+"/") || (shared && davShareID(dst.Path) != davShareID(r.URL.Path)) || (!shared && path.Dir(dstPath) == "/" && !s.liveCfg().allowRootUpload) {
+				http.Error(w, "forbidden destination", 403)
 				return
 			}
 		}
@@ -104,6 +122,15 @@ func (s *Server) webDAVHandler() http.Handler {
 		}
 		requestDAV.ServeHTTP(w, r)
 	})
+}
+
+func davShareID(name string) string {
+	id, _, _ := strings.Cut(strings.TrimPrefix(path.Clean(name), "/"), "/")
+	return id
+}
+func davProtectedRoot(name string, shared bool) bool {
+	p := path.Clean("/" + name)
+	return p == "/" || (shared && path.Dir(p) == "/")
 }
 
 type secureDAVFS struct {
@@ -175,8 +202,8 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 	if !fs.perms.Has(PermU) || rel == "" || (path.Dir(rel) == "." && !fs.server.liveCfg().allowRootUpload) {
 		return nil, os.ErrPermission
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-		return nil, err
+	if st, err := os.Stat(full); err == nil && st.IsDir() {
+		return nil, os.ErrPermission
 	}
 	token := make([]byte, 12)
 	if _, err := rand.Read(token); err != nil {
@@ -299,6 +326,24 @@ type davUploadFile struct {
 	fs              secureDAVFS
 	rel, full, temp string
 	body            *trackedBody
+	writeErr        error
+}
+
+func (f *davUploadFile) Write(b []byte) (int, error) {
+	n, err := f.File.Write(b)
+	if err != nil {
+		f.writeErr = err
+	}
+	return n, err
+}
+
+// Override the embedded file's fast path so copy errors abort publication too.
+func (f *davUploadFile) ReadFrom(r io.Reader) (int64, error) {
+	n, err := f.File.ReadFrom(r)
+	if err != nil {
+		f.writeErr = err
+	}
+	return n, err
 }
 
 func (f *davUploadFile) Close() error {
@@ -306,12 +351,16 @@ func (f *davUploadFile) Close() error {
 		_ = os.Remove(f.temp)
 		return err
 	}
-	if f.body != nil && f.body.failed() {
+	if f.writeErr != nil || (f.body != nil && f.body.failed()) {
 		_ = os.Remove(f.temp)
 		return errors.New("incomplete WebDAV upload discarded")
 	}
 	var backup string
-	if _, err := os.Lstat(f.full); err == nil {
+	if st, err := os.Lstat(f.full); err == nil {
+		if !st.Mode().IsRegular() {
+			_ = os.Remove(f.temp)
+			return os.ErrPermission
+		}
 		backup, _, err = f.fs.server.moveToTrash(f.full, f.rel)
 		if err != nil {
 			_ = os.Remove(f.temp)

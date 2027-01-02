@@ -113,19 +113,21 @@
 
 ### WebDAV（实验性，需重启）
 
-可启用独立 WebDAV 监听，复用 `Webd.User` / `Webd.Guest` 账号与共享根目录。当前实现使用 Go 的 `golang.org/x/net/webdav`，包含 PROPFIND、GET/HEAD、PUT、MKCOL、DELETE、COPY、MOVE、LOCK/UNLOCK 和 PROPPATCH。权限映射为：列目录 `l`、读取 `r`、上传/建目录/锁定 `u`、删除/移动/复制 `m`；WebDAV 上传到共享根目录也遵循 `Webd.AllowRootUpload`。DELETE 会移入 `.Trash`，上传使用同目录临时文件并在完成后替换。
+可启用独立 WebDAV 监听，复用 `Webd.User` / `Webd.Guest` 账号与共享根目录。当前实现使用 Go 的 `golang.org/x/net/webdav`，包含 PROPFIND、GET/HEAD、PUT、MKCOL、DELETE、COPY、MOVE、LOCK/UNLOCK 和 PROPPATCH。权限映射为：列目录 `l`、读取 `r`、上传/建目录/锁定/解锁/属性修改 `u`、删除 `m`、移动 `mu`、复制 `rlmu`（不支持跨共享移动或复制）；WebDAV 上传到共享根目录也遵循 `Webd.AllowRootUpload`。DELETE 会移入 `.Trash`，上传使用同目录临时文件并在完成后替换。
 
 ```conf
 Webd.WebDAV true
 Webd.WebDAV.Listen 9213
-# TLS 两项都配置时 WebDAV 使用 HTTPS；目前需手动提供证书和私钥
+# TLS 两项都配置时 WebDAV 使用 HTTPS；手动 PEM 与下方的自动申请二选一
 Webd.WebDAV.TLSCert "cert/fullchain.pem"
 Webd.WebDAV.TLSKey "cert/privatekey.pem"
 ```
 
-`Webd.WebDAV` 默认关闭；未指定 `Webd.WebDAV.Listen` 时默认监听 `9213`。证书相对路径以 `webd.conf` 所在目录为基准。Windows 可尝试映射 `https://服务器:端口/`（证书需由客户端现有信任链认可）；目前尚未实现阿里云 DNS-01 自动申请/续期，也未完成 Windows 10/11 原生客户端与 Office 的实机验收。Windows WebClient 默认文件大小限制和大目录行为仍由客户端决定；超限文件使用网页端。
+`Webd.WebDAV` 默认关闭；未指定 `Webd.WebDAV.Listen` 时默认监听 `9213`。证书相对路径以 `webd.conf` 所在目录为基准。Windows 可尝试映射 `https://服务器:端口/`（证书需由客户端现有信任链认可）；尚未完成 Windows 10/11 原生客户端与 Office 的实机验收。Windows WebClient 默认文件大小限制和大目录行为仍由客户端决定；超限文件使用网页端。
 
-当前阶段尚未实现部门/私人空间 ACL、WebDAV 与网页的统一文件锁、操作审计、管理员后台和百人负载验收。不要把本阶段视为完整企业生产方案。
+手动 PEM 每分钟重新加载，文件不匹配或过期时保留旧证书。自动模式请参考 [webd.conf.example](webd.conf.example) 的 Webd.ACME 配置。使用受限域名的阿里云 RAM 账号，仅向服务进程提供环境变量，不要将密钥放入配置文件、启动参数或日志。服务启动时若无可用证书，必须先成功签发才能启动 WebDAV。每 12 小时检查，在剩余有效期少于总时长三分之一或 30 天（取较小值）时续期。更改域名、账户设置或监听地址需重启。测试环境和正式环境分开存储，切换 Windows 运行账户前需考虑 DPAPI 账户绑定。自动模式只用于 WebDAV，不会将网页监听自动改成 HTTPS。尚未实测公网签发。
+
+已提供基础用户组、共享授权和管理员概览；私人空间、WebDAV 与网页的统一文件锁、操作审计、完整管理后台和百人负载验收仍未完成。不要把本阶段视为完整企业生产方案。
 
 ### 服务端行为
 

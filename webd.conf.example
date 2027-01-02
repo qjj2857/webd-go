@@ -13,7 +13,7 @@ Webd.Listen 9212
 # WebDAV 独立监听，默认关闭。启用后未配置监听地址时默认使用 9213。
 # WebDAV 复用下方 Webd.User / Webd.Guest 认证及共享目录。
 # WebDAV 与网页权限映射：PROPFIND=l，GET/HEAD=r，PUT/MKCOL/LOCK=u，
-# DELETE/MOVE/COPY=m。DELETE 移入现有 .Trash 回收站。
+# UNLOCK/PROPPATCH=u，DELETE=m，MOVE=mu，COPY=rlmu。禁止跨共享复制和移动。
 # Webd.WebDAV true
 # Webd.WebDAV.Listen 9213
 
