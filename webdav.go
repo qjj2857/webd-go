@@ -35,6 +35,19 @@ func (s *Server) webDAVHandler() http.Handler {
 		},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions && (r.RequestURI == "*" || r.URL.Path == "*") {
+			w.Header().Set("DAV", "1, 2")
+			w.Header().Set("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, COPY, MOVE, LOCK, UNLOCK, PROPPATCH")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// Some WebDAV clients build "//" or "/." when the configured base URL
+		// already ends with a slash. Treat those root variants as the root.
+		if path.Clean("/"+r.URL.Path) == "/" && r.URL.Path != "/" {
+			r = r.Clone(r.Context())
+			r.URL.Path = "/"
+			r.URL.RawPath = ""
+		}
 		if debugEnabled() {
 			info := &debugReqInfo{}
 			r = r.WithContext(context.WithValue(r.Context(), debugReqKey{}, info))
