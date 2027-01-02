@@ -71,7 +71,7 @@ a{color:inherit;text-decoration:none}
 .user-chip{display:flex; align-items:center; gap:8px; padding:4px 6px 4px 5px; border-radius:12px; background:var(--card2); border:1px solid var(--line)}
 .avatar{width:27px;height:27px;border-radius:9px;display:grid;place-items:center;color:#fff;font-weight:700;font-size:12px;background:linear-gradient(135deg,var(--accent),var(--accent2));text-transform:uppercase}
 .user-chip .name{font-weight:600; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.user-chip button{border:0;background:transparent;color:var(--muted);padding:4px;border-radius:7px;display:grid;place-items:center}
+.user-chip button{border:0;background:transparent;color:var(--muted);padding:4px 8px;border-radius:7px;display:grid;place-items:center;width:auto;min-width:34px;font-size:13px;font-weight:600}
 .user-chip button:hover{color:var(--danger);background:var(--row-hover)}
 
 /* layout */
@@ -433,6 +433,7 @@ function toast(msg, type='info') {
   $('toasts').appendChild(t);
   setTimeout(() => { t.style.transition='opacity .25s, transform .25s'; t.style.opacity='0'; t.style.transform='translateY(-6px)'; setTimeout(()=>t.remove(),260); }, 3200);
 }
+function parsePerm(s) { let p = 0; for (const c of String(s || '')) { if (c === 'r') p |= 1; else if (c === 'l') p |= 2; else if (c === 'u') p |= 4; else if (c === 'm') p |= 8; else if (c === 'S') p |= 16; else if (c === 'D') p |= 32; else if (c === '0') return 0; } return p; }
 function encodePath(segs) { return segs.map(encodeURIComponent).join('/'); }
 function segsOfPath(p) { return p.split('/').filter(Boolean); }
 function currentRawUrl(name) { return '/' + encodePath(segsOfPath(state.path).concat(name ? [name] : [])); }
@@ -661,7 +662,7 @@ function updateAuthUI() {
     const admin = el('button'); admin.title = '管理后台'; admin.className = 'icon-btn'; admin.textContent = '管理';
     admin.onclick = openAdminPanel;
     chip.appendChild(admin);
-    const out = el('button'); out.title = '退出登录'; out.innerHTML = SVG.logout;
+    const out = el('button'); out.title = '退出登录'; out.className = 'icon-btn'; out.textContent = '退出';
     out.onclick = async () => {
       await fetch('/api/logout', {method:'POST'});
       state.logged = false; state.user = ''; clearSearchState(); toast('已退出登录'); loadList();

@@ -18,25 +18,34 @@ import (
 )
 
 const (
-	wmTLSInit             = 0x8000 + 40
-	wmTLSBrowse           = 0x8000 + 41
-	wmTLSSave             = 0x8000 + 42
-	wmTLSCancel           = 0x8000 + 43
-	wsChildTLS            = 0x40000000
-	wsVisibleTLS          = 0x10000000
-	wsTabStopTLS          = 0x00010000
-	wsBorderTLS           = 0x00800000
-	wsVScrollTLS          = 0x00200000
-	esAutoHScrollTLS      = 0x0080
-	bsPushButtonTLS       = 0
-	bsAutoCheckTLS        = 3
-	esPasswordTLS         = 0x0020
-	cbDropDownListTLS     = 3
-	cbAddStringTLS        = 0x0143
-	cbSetCurSelTLS        = 0x014E
-	cbGetCurSelTLS        = 0x0147
-	bmGetCheckTLS         = 0x00F0
-	bmSetCheckTLS         = 0x00F1
+	wsChildTLS        = 0x40000000
+	wsVisibleTLS      = 0x10000000
+	wsTabStopTLS      = 0x00010000
+	wsBorderTLS       = 0x00800000
+	wsClipChildrenTLS = 0x02000000
+	wsVScrollTLS      = 0x00200000
+	esAutoHScrollTLS  = 0x0080
+	esPasswordTLS     = 0x0020
+	bsPushButtonTLS   = 0
+	bsAutoCheckTLS    = 3
+	bsOwnerDrawTLS    = 0x0000000B
+	cbDropDownListTLS = 3
+	cbAddStringTLS    = 0x0143
+	cbSetCurSelTLS    = 0x014E
+	cbGetCurSelTLS    = 0x0147
+	bmGetCheckTLS     = 0x00F0
+	bmSetCheckTLS     = 0x00F1
+	ssCenterImageTLS  = 0x0200
+	wmDrawItemTLS     = 0x002B
+	wmCtlColorEdit    = 0x0133
+	wmCtlColorListBox = 0x0134
+	wmCtlColorBtn     = 0x0135
+	wmCtlColorStatic  = 0x0138
+	odtButtonTLS      = 4
+	odsSelectedTLS    = 0x0001
+	odsDisabledTLS    = 0x0004
+	wmSetFontTLS      = 0x0030
+
 	idTLSProtocol         = 4001
 	idTLSListen           = 4002
 	idTLSHosts            = 4003
@@ -44,17 +53,30 @@ const (
 	idTLSEmail            = 4005
 	idTLSStage            = 4006
 	idTLSAgree            = 4007
-	idTLSWebDAV           = 4014
 	idTLSCert             = 4008
 	idTLSKey              = 4009
 	idTLSBrowseCert       = 4010
 	idTLSBrowseKey        = 4011
 	idTLSSave             = 4012
 	idTLSCancel           = 4013
+	idTLSWebDAV           = 4014
 	idTLSAccessID         = 4015
 	idTLSAccessSecret     = 4016
 	idTLSCredentialStatus = 4017
 	idTLSDAVListen        = 4018
+)
+
+const (
+	tlsClientW      = 880
+	tlsClientH      = 654
+	tlsCardX        = 24
+	tlsCardW        = 832
+	tlsLabelX       = 44
+	tlsFieldX       = 224
+	tlsFieldW       = 612
+	tlsBrowseFieldW = 540
+	tlsBrowseBtnX   = 776
+	tlsBrowseBtnW   = 60
 )
 
 type openFileNameW struct {
@@ -83,17 +105,63 @@ type openFileNameW struct {
 	FlagsEx       uint32
 }
 
+type drawItemStructTLS struct {
+	CtlType    uint32
+	CtlID      uint32
+	ItemID     uint32
+	ItemAction uint32
+	ItemState  uint32
+	HwndItem   uintptr
+	HDC        uintptr
+	RcItem     rect
+	ItemData   uintptr
+}
+
 var (
 	tlsGuiClass     = "WebdGoTLSConfigClass"
 	tlsGuiVersion   string
 	tlsGuiWindow    uintptr
 	tlsGuiControls  = map[int]uintptr{}
+	tlsStatusText   string
 	tlsGuiProc      = syscall.NewLazyDLL("user32.dll").NewProc("GetWindowTextW")
 	tlsSetTextProc  = syscall.NewLazyDLL("user32.dll").NewProc("SetWindowTextW")
 	tlsSendProc     = syscall.NewLazyDLL("user32.dll").NewProc("SendMessageW")
 	tlsOpenFileProc = syscall.NewLazyDLL("comdlg32.dll").NewProc("GetOpenFileNameW")
 	tlsInstProc     = syscall.NewLazyDLL("kernel32.dll").NewProc("GetModuleHandleW")
+	tlsBgBrush      uintptr
+	tlsCardBrush    uintptr
+	tlsFontTitle    uintptr
+	tlsFontSub      uintptr
+	tlsFontSection  uintptr
+	tlsFontLabel    uintptr
+	tlsFontInput    uintptr
+	tlsFontBtn      uintptr
+	tlsFontSmall    uintptr
+	tlsFontCheck    uintptr
 )
+
+func tlsEnsureResources() {
+	if tlsBgBrush == 0 {
+		tlsBgBrush, _, _ = procSolidBrush.Call(uintptr(colBg))
+	}
+	if tlsCardBrush == 0 {
+		tlsCardBrush, _, _ = procSolidBrush.Call(uintptr(colCard))
+	}
+	if tlsFontInput == 0 {
+		tlsFontTitle = guiMakeFont(18, 700)
+		tlsFontSub = guiMakeFont(12, 400)
+		tlsFontSection = guiMakeFont(14, 700)
+		tlsFontLabel = guiMakeFont(13, 400)
+		tlsFontInput = guiMakeFont(13, 400)
+		tlsFontBtn = guiMakeFont(13, 700)
+		tlsFontSmall = guiMakeFont(11, 400)
+		tlsFontCheck = guiMakeFont(12, 400)
+	}
+}
+
+func tlsSetFont(hwnd, font uintptr) {
+	tlsSendProc.Call(hwnd, wmSetFontTLS, font, 1)
+}
 
 func tlsText(hwnd uintptr) string {
 	buf := make([]uint16, 4096)
@@ -103,38 +171,42 @@ func tlsText(hwnd uintptr) string {
 func tlsSetText(hwnd uintptr, value string) {
 	tlsSetTextProc.Call(hwnd, uintptr(unsafe.Pointer(utf16(value))))
 }
-func tlsEdit(parent uintptr, id int, label string, x, y, w int) uintptr {
-	return tlsEditStyle(parent, id, label, x, y, w, 0)
-}
-func tlsEditStyle(parent uintptr, id int, label string, x, y, w int, extra uintptr) uintptr {
-	create := func(class, text string, style uintptr, cx int) uintptr {
-		h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16(class))), uintptr(unsafe.Pointer(utf16(text))), wsChildTLS|wsVisibleTLS|style, uintptr(x), uintptr(y), uintptr(cx), 26, parent, uintptr(id), 0, 0)
-		return h
+
+func tlsEditModern(parent uintptr, id int, x, y, w int, password bool) uintptr {
+	style := uintptr(wsChildTLS | wsVisibleTLS | wsTabStopTLS | wsBorderTLS | esAutoHScrollTLS)
+	if password {
+		style |= esPasswordTLS
 	}
-	create("STATIC", label, 0, 132)
-	x += 142
-	h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("EDIT"))), 0, wsChildTLS|wsVisibleTLS|wsTabStopTLS|wsBorderTLS|esAutoHScrollTLS|extra, uintptr(x), uintptr(y), uintptr(w-142), 26, parent, uintptr(id), 0, 0)
+	h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("EDIT"))), 0, style, uintptr(s(x)), uintptr(s(y)), uintptr(s(w)), uintptr(s(28)), parent, uintptr(id), 0, 0)
+	tlsSetFont(h, tlsFontInput)
 	tlsGuiControls[id] = h
 	return h
 }
-func tlsCheck(parent uintptr, id int, label string, x, y int) uintptr {
-	h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("BUTTON"))), uintptr(unsafe.Pointer(utf16(label))), wsChildTLS|wsVisibleTLS|wsTabStopTLS|bsAutoCheckTLS, uintptr(x), uintptr(y), 520, 26, parent, uintptr(id), 0, 0)
+
+func tlsCheckModern(parent uintptr, id int, label string, x, y, w int) uintptr {
+	h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("BUTTON"))), uintptr(unsafe.Pointer(utf16(label))), wsChildTLS|wsVisibleTLS|wsTabStopTLS|bsAutoCheckTLS, uintptr(s(x)), uintptr(s(y)), uintptr(s(w)), uintptr(s(22)), parent, uintptr(id), 0, 0)
+	tlsSetFont(h, tlsFontCheck)
 	tlsGuiControls[id] = h
 	return h
 }
-func tlsButton(parent uintptr, id int, label string, x, y, w int) uintptr {
-	h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("BUTTON"))), uintptr(unsafe.Pointer(utf16(label))), wsChildTLS|wsVisibleTLS|wsTabStopTLS|bsPushButtonTLS, uintptr(x), uintptr(y), uintptr(w), 30, parent, uintptr(id), 0, 0)
-	tlsGuiControls[id] = h
-	return h
+
+func tlsButtonModern(parent uintptr, id int, label string, x, y, w, h int, font uintptr) uintptr {
+	btn, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("BUTTON"))), uintptr(unsafe.Pointer(utf16(label))), wsChildTLS|wsVisibleTLS|wsTabStopTLS|bsOwnerDrawTLS, uintptr(s(x)), uintptr(s(y)), uintptr(s(w)), uintptr(s(h)), parent, uintptr(id), 0, 0)
+	tlsSetFont(btn, font)
+	tlsGuiControls[id] = btn
+	return btn
 }
-func tlsCombo(parent uintptr, id int, items []string, x, y, w int) uintptr {
-	h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("COMBOBOX"))), 0, wsChildTLS|wsVisibleTLS|wsTabStopTLS|cbDropDownListTLS, uintptr(x), uintptr(y), uintptr(w), 160, parent, uintptr(id), 0, 0)
+
+func tlsComboModern(parent uintptr, id int, items []string, x, y, w int) uintptr {
+	h, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("COMBOBOX"))), 0, wsChildTLS|wsVisibleTLS|wsTabStopTLS|wsVScrollTLS|cbDropDownListTLS, uintptr(s(x)), uintptr(s(y)), uintptr(s(w)), uintptr(s(160)), parent, uintptr(id), 0, 0)
+	tlsSetFont(h, tlsFontInput)
 	for _, item := range items {
 		tlsSendProc.Call(h, cbAddStringTLS, 0, uintptr(unsafe.Pointer(utf16(item))))
 	}
 	tlsGuiControls[id] = h
 	return h
 }
+
 func tlsSelectFile(owner uintptr, title string) string {
 	buf := make([]uint16, 32768)
 	filter := unicodeutf16.Encode([]rune("PEM / 证书文件\x00*.pem;*.crt;*.cer;*.key\x00所有文件\x00*.*\x00"))
@@ -146,10 +218,117 @@ func tlsSelectFile(owner uintptr, title string) string {
 	}
 	return syscall.UTF16ToString(buf)
 }
+
+func tlsLabel(hdc uintptr, text string, x, y, w, h int) {
+	guiText(hdc, text, sr(x, y, w, h), tlsFontLabel, colText, dtSingleLine|dtVCenter|dtEndEllipsis|dtNoPrefix)
+}
+
+func tlsSection(hdc uintptr, x, y, w, h int, title, hint string) {
+	guiRoundFill(hdc, sr(x, y, w, h), s(14), colCard, colBorder)
+	guiText(hdc, title, sr(x+20, y+10, w-40, 18), tlsFontSection, colText, dtSingleLine|dtVCenter|dtNoPrefix)
+	if hint != "" {
+		guiText(hdc, hint, sr(x+340, y+10, w-360, 18), tlsFontSmall, colMuted, dtRight|dtSingleLine|dtVCenter|dtNoPrefix)
+	}
+}
+
+func tlsPaint(hwnd uintptr) {
+	var ps paintStruct
+	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+	if hdc == 0 {
+		return
+	}
+	var client rect
+	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
+	guiFill(hdc, client, colBg)
+
+	// header
+	guiRoundFill(hdc, sr(24, 14, 5, 38), s(3), colAccent, 0)
+	guiText(hdc, "TLS / HTTPS 与证书配置", sr(42, 8, 760, 32), tlsFontTitle, colText, dtSingleLine|dtVCenter|dtNoPrefix)
+	guiText(hdc, "配置网页与 WebDAV 的协议、监听地址、证书和阿里云自动签发", sr(42, 38, 760, 18), tlsFontSub, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
+
+	tlsSection(hdc, tlsCardX, 58, tlsCardW, 166, "协议与监听", "多个地址用逗号分隔；兼容模式使用独立 WebDAV 监听")
+	tlsLabel(hdc, "运行模式", tlsLabelX, 90, 170, 28)
+	tlsLabel(hdc, "网页监听地址", tlsLabelX, 123, 170, 28)
+	tlsLabel(hdc, "旧模式 DAV 监听", tlsLabelX, 156, 170, 28)
+	tlsLabel(hdc, "WebDAV Host", tlsLabelX, 189, 170, 28)
+
+	tlsSection(hdc, tlsCardX, 232, tlsCardW, 150, "自动证书（Let's Encrypt + AliDNS）", "与手动证书二选一")
+	tlsLabel(hdc, "ACME 域名", tlsLabelX, 264, 170, 28)
+	tlsLabel(hdc, "联系邮箱", tlsLabelX, 297, 170, 28)
+
+	tlsSection(hdc, tlsCardX, 390, tlsCardW, 100, "手动 PEM 证书", "与自动证书二选一")
+	tlsLabel(hdc, "证书文件", tlsLabelX, 422, 170, 28)
+	tlsLabel(hdc, "私钥文件", tlsLabelX, 455, 170, 28)
+
+	tlsSection(hdc, tlsCardX, 498, tlsCardW, 108, "AliDNS AccessKey 凭据", "DPAPI 加密保存在配置旁")
+	tlsLabel(hdc, "AccessKey ID", tlsLabelX, 530, 170, 28)
+	tlsLabel(hdc, "AccessKey Secret", tlsLabelX, 560, 170, 28)
+	if tlsStatusText != "" {
+		guiText(hdc, tlsStatusText, sr(tlsFieldX, 591, tlsFieldW, 13), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtEndEllipsis|dtNoPrefix)
+	}
+
+	guiText(hdc, "保存后需重启服务，协议、监听地址和证书变更才会生效", sr(28, 614, 540, 32), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
+
+	procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+}
+
+func tlsParamPointer(v uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&v))
+}
+
+func tlsDrawButton(dis *drawItemStructTLS) {
+	if dis == nil || dis.HDC == 0 || dis.CtlType != odtButtonTLS {
+		return
+	}
+	id := int(dis.CtlID)
+	r := dis.RcItem
+	disabled := dis.ItemState&odsDisabledTLS != 0
+	selected := dis.ItemState&odsSelectedTLS != 0
+	switch id {
+	case idTLSSave:
+		guiFill(dis.HDC, r, colBg)
+		switch {
+		case disabled:
+			guiRoundFill(dis.HDC, r, s(10), colBorder, 0)
+			guiText(dis.HDC, "保存配置", r, tlsFontBtn, colMuted, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+		case selected:
+			guiRoundFill(dis.HDC, r, s(10), colAccentD, 0)
+			guiText(dis.HDC, "保存配置", r, tlsFontBtn, colCard, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+		default:
+			guiGradBtn(dis.HDC, r, s(10), 0x5B5BF0, 0x4F46E5, "保存配置")
+		}
+	case idTLSCancel:
+		guiFill(dis.HDC, r, colBg)
+		guiRoundFill(dis.HDC, r, s(10), colCard, colBorder)
+		guiText(dis.HDC, "取消", r, tlsFontBtn, colText, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+	case idTLSBrowseCert, idTLSBrowseKey:
+		guiFill(dis.HDC, r, colCard)
+		guiRoundFill(dis.HDC, r, s(8), colRow, colBorder)
+		guiText(dis.HDC, "选择", r, tlsFontLabel, colAccentD, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+	}
+}
+
 func tlsGuiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	switch message {
-	case wmTLSInit:
+	case wmEraseBkgnd:
+		return 1
+	case wmPaint:
+		tlsPaint(hwnd)
 		return 0
+	case wmCtlColorEdit, wmCtlColorListBox:
+		procSetTextCol.Call(wParam, uintptr(colText))
+		return tlsCardBrush
+	case wmCtlColorStatic:
+		procSetBkMode.Call(wParam, 1)
+		procSetTextCol.Call(wParam, uintptr(colText))
+		return tlsCardBrush
+	case wmCtlColorBtn:
+		return tlsCardBrush
+	case wmDrawItemTLS:
+		if lParam != 0 {
+			tlsDrawButton((*drawItemStructTLS)(tlsParamPointer(lParam)))
+		}
+		return 1
 	case wmCommand:
 		id := int(wParam & 0xffff)
 		switch id {
@@ -199,42 +378,66 @@ func guiTLSConfigDialog() {
 		procSetFgWin.Call(tlsGuiWindow)
 		return
 	}
+	tlsEnsureResources()
 	inst, _, _ := tlsInstProc.Call(0)
-	class := wndClassEx{CbSize: uint32(unsafe.Sizeof(wndClassEx{})), LpfnWndProc: tlsGuiWndProcCb, HInstance: inst, HCursor: guiHand, HbrBackground: 6, LpszClassName: utf16(tlsGuiClass)}
+	class := wndClassEx{CbSize: uint32(unsafe.Sizeof(wndClassEx{})), LpfnWndProc: tlsGuiWndProcCb, HInstance: inst, HCursor: guiHand, HbrBackground: tlsBgBrush, LpszClassName: utf16(tlsGuiClass)}
 	procRegister.Call(uintptr(unsafe.Pointer(&class)))
-	hwnd, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16(tlsGuiClass))), uintptr(unsafe.Pointer(utf16("TLS / HTTPS 与证书配置"))), wsCaption|wsSysMenu, 0x80000000, 0x80000000, 700, 650, guiHWnd, 0, inst, 0)
+	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsVisible | wsClipChildrenTLS)
+	wr := rect{0, 0, s(tlsClientW), s(tlsClientH)}
+	procAdjustRect.Call(uintptr(unsafe.Pointer(&wr)), style, 0, 0)
+	owl, oht := wr.R-wr.L, wr.B-wr.T
+	var wa rect
+	procSysParams.Call(0x0030, 0, uintptr(unsafe.Pointer(&wa)), 0)
+	x, y := wa.L+(wa.R-wa.L-owl)/2, wa.T+(wa.B-wa.T-oht)/2
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	hwnd, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16(tlsGuiClass))), uintptr(unsafe.Pointer(utf16("TLS / HTTPS 与证书配置"))), style, uintptr(x), uintptr(y), uintptr(owl), uintptr(oht), guiHWnd, 0, inst, 0)
 	if hwnd == 0 {
 		return
 	}
 	tlsGuiWindow = hwnd
 	tlsGuiControls = map[int]uintptr{}
 	tlsGuiVersion = ""
-	tlsCombo(hwnd, idTLSProtocol, []string{"兼容模式", "HTTP", "HTTPS"}, 18, 18, 210)
-	tlsEdit(hwnd, idTLSListen, "网页监听地址", 18, 58, 640)
-	tlsEdit(hwnd, idTLSDAVListen, "旧模式 DAV 监听", 18, 98, 640)
-	tlsEdit(hwnd, idTLSHosts, "统一模式 DAV Host", 18, 138, 640)
-	tlsEdit(hwnd, idTLSDomains, "ACME 域名（空格分隔）", 18, 178, 640)
-	tlsEdit(hwnd, idTLSEmail, "ACME 联系邮箱", 18, 218, 640)
-	tlsCheck(hwnd, idTLSStage, "使用 Let's Encrypt staging 测试环境", 18, 252)
-	tlsCheck(hwnd, idTLSAgree, "我已阅读并同意 Let's Encrypt 服务条款", 18, 282)
-	tlsCheck(hwnd, idTLSWebDAV, "启用 WebDAV", 18, 312)
-	tlsEdit(hwnd, idTLSCert, "手动证书 PEM", 18, 354, 520)
-	tlsButton(hwnd, idTLSBrowseCert, "浏览…", 574, 352, 84)
-	tlsEdit(hwnd, idTLSKey, "手动私钥 PEM", 18, 394, 520)
-	tlsButton(hwnd, idTLSBrowseKey, "浏览…", 574, 392, 84)
-	tlsEdit(hwnd, idTLSAccessID, "AliDNS AccessKey ID", 18, 436, 640)
-	tlsEditStyle(hwnd, idTLSAccessSecret, "AliDNS AccessKey Secret", 18, 476, 640, esPasswordTLS)
-	status := "AliDNS AccessKey 尚未保存"
+
+	// Tab order follows creation order.
+	tlsComboModern(hwnd, idTLSProtocol, []string{"兼容模式（Protocol 留空）", "HTTP（明文）", "HTTPS"}, tlsFieldX, 90, 220)
+	tlsCheckModern(hwnd, idTLSWebDAV, "启用 WebDAV", 470, 93, 360)
+	tlsEditModern(hwnd, idTLSListen, tlsFieldX, 123, tlsFieldW, false)
+	tlsEditModern(hwnd, idTLSDAVListen, tlsFieldX, 156, tlsFieldW, false)
+	tlsEditModern(hwnd, idTLSHosts, tlsFieldX, 189, tlsFieldW, false)
+
+	tlsEditModern(hwnd, idTLSDomains, tlsFieldX, 264, tlsFieldW, false)
+	tlsEditModern(hwnd, idTLSEmail, tlsFieldX, 297, tlsFieldW, false)
+	tlsCheckModern(hwnd, idTLSStage, "使用 Let's Encrypt staging 测试环境（证书不受 Windows 信任）", tlsFieldX, 329, tlsFieldW)
+	tlsCheckModern(hwnd, idTLSAgree, "我已阅读并同意 Let's Encrypt 服务条款", tlsFieldX, 352, tlsFieldW)
+
+	tlsEditModern(hwnd, idTLSCert, tlsFieldX, 422, tlsBrowseFieldW, false)
+	tlsButtonModern(hwnd, idTLSBrowseCert, "选择", tlsBrowseBtnX, 422, tlsBrowseBtnW, 28, tlsFontLabel)
+	tlsEditModern(hwnd, idTLSKey, tlsFieldX, 455, tlsBrowseFieldW, false)
+	tlsButtonModern(hwnd, idTLSBrowseKey, "选择", tlsBrowseBtnX, 455, tlsBrowseBtnW, 28, tlsFontLabel)
+
+	tlsEditModern(hwnd, idTLSAccessID, tlsFieldX, 530, tlsFieldW, false)
+	tlsEditModern(hwnd, idTLSAccessSecret, tlsFieldX, 560, tlsFieldW, true)
+	tlsStatusText = "尚未保存 AliDNS AccessKey；填写 ID 和 Secret 后将使用当前 Windows 账号 DPAPI 加密保存。"
 	if aliCredentialsConfigured(configDiskPath(guiSrv.cfg)) {
-		status = "AliDNS AccessKey 已使用当前 Windows 账号 DPAPI 加密保存；留空可继续使用现有凭据。"
+		tlsStatusText = "已使用当前 Windows 账号 DPAPI 加密保存；留空可继续使用现有凭据。"
+	} else if os.Getenv("WEBD_ALI_ACCESS_KEY_ID") != "" && os.Getenv("WEBD_ALI_ACCESS_KEY_SECRET") != "" {
+		tlsStatusText = "当前使用进程环境变量中的 AliDNS 凭据；填写后可改用 DPAPI 保存。"
 	}
-	lab, _, _ := procCreateWin.Call(0, uintptr(unsafe.Pointer(utf16("STATIC"))), uintptr(unsafe.Pointer(utf16(status))), wsChildTLS|wsVisibleTLS, 18, 516, 640, 30, hwnd, 0, inst, 0)
-	_ = lab
-	tlsButton(hwnd, idTLSSave, "保存配置和凭据", 420, 578, 138)
-	tlsButton(hwnd, idTLSCancel, "取消", 566, 578, 92)
+
+	tlsButtonModern(hwnd, idTLSCancel, "取消", 596, 614, 100, 32, tlsFontBtn)
+	tlsButtonModern(hwnd, idTLSSave, "保存配置", 708, 614, 148, 32, tlsFontBtn)
 	guiLoadTLSControls()
 	procShowWin.Call(hwnd, swShowNormal)
+	procUpdateWin.Call(hwnd)
 	procSetFgWin.Call(hwnd)
+	if h := tlsGuiControls[idTLSListen]; h != 0 {
+		procSetFocus.Call(h)
+	}
 }
 
 func guiLoadTLSControls() {
@@ -265,16 +468,18 @@ func guiLoadTLSControls() {
 	set(idTLSEmail, cfg.ACMEEmail)
 	set(idTLSCert, cfg.WebDAVTLSCert)
 	set(idTLSKey, cfg.WebDAVTLSKey)
-	if cfg.WebDAV {
-		tlsSendProc.Call(tlsGuiControls[idTLSWebDAV], bmSetCheckTLS, 1, 0)
+	check := func(id int, on bool) {
+		v := uintptr(0)
+		if on {
+			v = 1
+		}
+		tlsSendProc.Call(tlsGuiControls[id], bmSetCheckTLS, v, 0)
 	}
-	if cfg.ACMEStaging {
-		tlsSendProc.Call(tlsGuiControls[idTLSStage], bmSetCheckTLS, 1, 0)
-	}
-	if cfg.ACMEAgree {
-		tlsSendProc.Call(tlsGuiControls[idTLSAgree], bmSetCheckTLS, 1, 0)
-	}
+	check(idTLSWebDAV, cfg.WebDAV)
+	check(idTLSStage, cfg.ACMEStaging)
+	check(idTLSAgree, cfg.ACMEAgree)
 }
+
 func guiSaveTLSConfig() error {
 	cfg := *guiSrv.cfg
 	idx, _, _ := tlsSendProc.Call(tlsGuiControls[idTLSProtocol], cbGetCurSelTLS, 0, 0)
