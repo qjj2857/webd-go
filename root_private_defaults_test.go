@@ -34,6 +34,21 @@ func TestConfigRootRelativeToConfigFileAndDefaultRootUpload(t *testing.T) {
 	if cfg.Root != root {
 		t.Fatalf("root=%q want config-relative %q", cfg.Root, root)
 	}
+	fresh, err := loadConfigForReload([]byte("Webd.Root data\nWebd.Listen 127.0.0.1:0\nWebd.Protocol https\nWebd.ACME.Domains files.example.com\nWebd.ACME.Email ops@example.com\nWebd.ACME.AgreeTOS true\n"), cfg.cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Root != root {
+		t.Fatalf("reload root=%q want %q", fresh.Root, root)
+	}
+	defaultReload, err := loadConfigForReload([]byte("Webd.Listen 127.0.0.1:0\n"), cfg.cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDefault, _ := filepath.Abs("web")
+	if defaultReload.Root != wantDefault {
+		t.Fatalf("default reload root=%q want working-directory root %q", defaultReload.Root, wantDefault)
+	}
 	if err = os.WriteFile(filepath.Join(root, "visible.txt"), []byte("existing"), 0600); err != nil {
 		t.Fatal(err)
 	}

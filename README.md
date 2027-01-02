@@ -126,7 +126,9 @@ Webd.WebDAV.Host dav.example.com
 
 把 `Webd.Protocol` 改为 `https` 时，网页、管理 API 和 WebDAV 都在同一组 `Webd.Listen` 地址上使用 HTTPS。端口可配置（例如 `8443`），不固定为 443。ACME DNS-01 或手动证书成功加载后才启用 HTTPS；证书加载或签发失败时直接拒绝启动，不回退为 HTTP。管理员若要明文服务，可明确选择 `Webd.Protocol http`。证书 SAN 必须覆盖网页与 WebDAV Host。`Webd.WebDAV.Host` 只用于同端口分流，其他 Host 提供网页及管理 API。没有配置 Protocol 的旧配置继续按兼容模式独立监听 `Webd.Listen` 和 `Webd.WebDAV.Listen`。
 
-ACME 使用受限域名的阿里云 RAM 账号，并仅通过服务进程环境变量提供密钥。自动续期每 12 小时检查，临近到期时续期并热加载；具体参数见 [webd.conf.example](webd.conf.example)。明文 HTTP 仅在管理员明确配置 `Webd.Protocol http` 时启用。测试环境证书不受 Windows 默认信任；尚未实测公网签发，也未完成 Windows 10/11 原生挂载和 Office 编辑验收。
+Windows 托盘 GUI 的 `TLS / 证书配置` 可设置协议、监听地址、WebDAV Host、ACME 域名和邮箱、staging、条款确认，并可在本机填写 AliDNS AccessKey ID/Secret；也可浏览选择手动 PEM 证书和私钥。AccessKey 使用录入时 Windows 用户的 DPAPI 加密，保存在配置旁独立的 `.alidns` 文件，不写入 `web-go.conf`、网页管理 API 或日志。若以 Windows 服务运行，服务账号必须是保存凭据时的同一 Windows 用户，或由服务账号启动 GUI 并重新录入；否则 DPAPI 无法解密凭据。Secret 输入不会在再次打开窗口时回显，留空沿用现有凭据。
+
+启用 HTTPS + ACME 并保存后，服务启动时若没有有效证书会自动注册 ACME 账户并申请首张证书；之后每 12 小时检查并在临近到期时续期和热加载。GUI 保存只更新配置，不会在窗口保存时访问公网，协议、监听与证书变更需要重启服务。ACME 使用受限域名的阿里云 RAM 账号；非 Windows 系统仍通过进程环境变量提供密钥。具体参数见 [webd.conf.example](webd.conf.example)。明文 HTTP 仅在管理员明确配置 `Webd.Protocol http` 时启用。测试环境证书不受 Windows 默认信任；尚未实测公网签发，也未完成 Windows 10/11 原生挂载和 Office 编辑验收。
 
 Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/WebDAV.ps1)。默认只读检查，映射时由 Windows 提示输入密码。脚本不会启动服务、修改注册表或安装证书。若 WebClient 未运行，请由本机管理员确认策略。断开时仅处理与指定服务器匹配的网络盘。
 

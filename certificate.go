@@ -173,11 +173,32 @@ func (m *certManager) refresh() error {
 	m.active.Store(&pair)
 	return nil
 }
+func configDiskPath(cfg *Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if cfg.configAbsPath != "" {
+		return cfg.configAbsPath
+	}
+	if cfg.Path == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(cfg.Path); err == nil {
+		return abs
+	}
+	return cfg.Path
+}
+
 func obtainAliyunCertificate(m *certManager) (*certificate.Resource, error) {
 	cfg := m.cfg
 	dns := alidns.NewDefaultConfig()
 	dns.APIKey = os.Getenv("WEBD_ALI_ACCESS_KEY_ID")
 	dns.SecretKey = os.Getenv("WEBD_ALI_ACCESS_KEY_SECRET")
+	if dns.APIKey == "" || dns.SecretKey == "" {
+		if id, secret, err := loadAliCredentials(configDiskPath(cfg)); err == nil {
+			dns.APIKey, dns.SecretKey = id, secret
+		}
+	}
 	if dns.APIKey == "" || dns.SecretKey == "" {
 		return nil, errors.New("missing AliDNS process credentials")
 	}
@@ -254,9 +275,9 @@ func newCertManager(cfg *Config) (*certManager, error) {
 	if err := validateACME(cfg); err != nil {
 		return nil, err
 	}
-	abs, err := filepath.Abs(cfg.Path)
-	if err != nil {
-		return nil, err
+	abs := configDiskPath(cfg)
+	if abs == "" {
+		return nil, errors.New("missing config file path")
 	}
 	dir, err := resolvedFilePath(filepath.Dir(abs))
 	if err != nil {

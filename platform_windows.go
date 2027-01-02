@@ -95,6 +95,7 @@ const (
 	idExit   = 103
 	idShow   = 104
 	idReload = 105
+	idTLS    = 106
 	idCopy   = 200
 )
 
@@ -339,17 +340,17 @@ type hitItem struct {
 }
 
 type guiLayout struct {
-	w, h                                   int32
-	icon                                   rect
-	title, subGreen, subMuted              rect
-	dotHalo, dotCore                       rect
-	card1, card2, card3                    rect
-	sec1, sec2, sec3, total3               rect
-	chart                                  rect
-	rows, pills                            []rect
-	connRows                               []rect
-	labels, values                         [3]rect
-	btnOpen, btnFolder, btnReload, btnExit rect
+	w, h                                           int32
+	icon                                           rect
+	title, subGreen, subMuted                      rect
+	dotHalo, dotCore                               rect
+	card1, card2, card3                            rect
+	sec1, sec2, sec3, total3                       rect
+	chart                                          rect
+	rows, pills                                    []rect
+	connRows                                       []rect
+	labels, values                                 [3]rect
+	btnOpen, btnFolder, btnReload, btnTLS, btnExit rect
 }
 
 var guiLabels = [3]string{"共享目录", "下载限速", "上传速度"}
@@ -480,6 +481,7 @@ func showTrayMenu() {
 	procAppendMenu.Call(hmenu, mfString, idOpen, uintptr(unsafe.Pointer(utf16("打开网盘"))))
 	procAppendMenu.Call(hmenu, mfString, idShow, uintptr(unsafe.Pointer(utf16("显示窗口"))))
 	procAppendMenu.Call(hmenu, mfString, idReload, uintptr(unsafe.Pointer(utf16("重载配置"))))
+	procAppendMenu.Call(hmenu, mfString, idTLS, uintptr(unsafe.Pointer(utf16("TLS / 证书配置"))))
 	procAppendMenu.Call(hmenu, mfString, idExit, uintptr(unsafe.Pointer(utf16("退出"))))
 	var pt point
 	procGetCursor.Call(uintptr(unsafe.Pointer(&pt)))
@@ -494,6 +496,8 @@ func showTrayMenu() {
 		procShowWin.Call(guiHWnd, swShowNormal)
 	case idReload:
 		guiReloadConfig()
+	case idTLS:
+		guiTLSConfigDialog()
 	case idExit:
 		quitGUI()
 	}
@@ -693,10 +697,11 @@ func guiBuildLayout() {
 	}
 
 	btnY := card3Top + card3H + 18
-	L.btnOpen = sr(28, btnY, 160, 42)
-	L.btnFolder = sr(200, btnY, 136, 42)
-	L.btnReload = sr(348, btnY, 136, 42)
-	L.btnExit = sr(28+cardW-112, btnY, 112, 42)
+	L.btnOpen = sr(28, btnY, 128, 42)
+	L.btnFolder = sr(164, btnY, 116, 42)
+	L.btnReload = sr(292, btnY, 112, 42)
+	L.btnTLS = sr(416, btnY, 80, 42)
+	L.btnExit = sr(508, btnY, 104, 42)
 	L.h = s(btnY + 42 + 18)
 
 	guiL = L
@@ -705,6 +710,7 @@ func guiBuildLayout() {
 	add(idOpen, L.btnOpen)
 	add(idFolder, L.btnFolder)
 	add(idReload, L.btnReload)
+	add(idTLS, L.btnTLS)
 	add(idExit, L.btnExit)
 	for i := 0; i < len(guiURLs); i++ {
 		add(idCopy+i, L.pills[i])
@@ -1051,6 +1057,15 @@ func guiPaint(hwnd uintptr) {
 	guiRoundFill(mem, L.btnReload, s(12), bg, border)
 	guiText(mem, "重载配置", L.btnReload, fontBtn, fg, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
 
+	bg, border, fg = colCard, colBtn2, colAccent
+	if guiDown == idTLS {
+		bg = cr(0xE3E4FB)
+	} else if guiHover == idTLS {
+		bg = colBtn2Hov
+	}
+	guiRoundFill(mem, L.btnTLS, s(12), bg, border)
+	guiText(mem, "TLS", L.btnTLS, fontBtn, fg, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+
 	bg, border, fg = colCard, colBtn2, colMuted
 	if guiDown == idExit {
 		bg, border, fg = colRedBg, colRed, colRed
@@ -1103,6 +1118,8 @@ func guiClick(id int) {
 		openFolder()
 	case id == idReload:
 		guiReloadConfig()
+	case id == idTLS:
+		guiTLSConfigDialog()
 	case id == idExit:
 		quitGUI()
 	case id >= idCopy && id-idCopy < len(guiURLs):
@@ -1241,6 +1258,8 @@ func guiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			openFolder()
 		case idReload:
 			guiReloadConfig()
+		case idTLS:
+			guiTLSConfigDialog()
 		case idExit:
 			quitGUI()
 		}

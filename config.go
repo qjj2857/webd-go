@@ -98,13 +98,14 @@ type PrivateGrant struct {
 }
 
 type Config struct {
-	Root         string
-	Path         string
-	Listen       []string
-	WebDAV       bool
-	WebDAVListen []string
-	Protocol     string
-	WebDAVHosts  []string
+	Root          string
+	Path          string
+	configAbsPath string
+	Listen        []string
+	WebDAV        bool
+	WebDAVListen  []string
+	Protocol      string
+	WebDAVHosts   []string
 
 	WebDAVTLSCert string
 	WebDAVTLSKey  string
@@ -152,6 +153,7 @@ type Config struct {
 type cliOverrides struct {
 	rootSet, listenSet, hide, debug bool
 	root                            string
+	configPath                      string
 	listens                         []string
 	browserSet                      bool
 	browser                         string
@@ -492,7 +494,7 @@ func loadConfigPath(explicit string) (*Config, error) {
 	if !rootSpecified {
 		cfg.Root = "web"
 	}
-	if cfg.WebDAV && len(cfg.WebDAVListen) == 0 {
+	if cfg.WebDAV && cfg.Protocol == "" && len(cfg.WebDAVListen) == 0 {
 		cfg.WebDAVListen = []string{"9213"}
 	}
 	if root != "" {
@@ -545,7 +547,6 @@ func loadConfigPath(explicit string) (*Config, error) {
 			}
 		}
 	}
-	cfg.cli = ov
 	if cfg.Path == "" {
 		cfg.Path = "web-go.conf"
 	}
@@ -556,6 +557,9 @@ func loadConfigPath(explicit string) (*Config, error) {
 			configPath = absolute
 		}
 	}
+	cfg.configAbsPath = configPath
+	ov.configPath = configPath
+	cfg.cli = ov
 	if rootSpecified && !filepath.IsAbs(cfg.Root) {
 		cfg.Root = filepath.Join(filepath.Dir(configPath), cfg.Root)
 	} else if !rootSpecified && !filepath.IsAbs(cfg.Root) {
@@ -594,13 +598,15 @@ func loadConfigForReload(data []byte, ov cliOverrides) (*Config, error) {
 	if err := loadConfigReader(cfg, bytes.NewReader(data)); err != nil {
 		return nil, err
 	}
+	rootSpecified := cfg.Root != ""
 	if len(cfg.Listen) == 0 {
 		cfg.Listen = []string{"9212"}
 	}
 	if cfg.Root == "" {
 		cfg.Root = "web"
 	}
-	if cfg.WebDAV && len(cfg.WebDAVListen) == 0 {
+	cfg.configAbsPath = ov.configPath
+	if cfg.WebDAV && cfg.Protocol == "" && len(cfg.WebDAVListen) == 0 {
 		cfg.WebDAVListen = []string{"9213"}
 	}
 	if ov.listenSet {
@@ -608,6 +614,13 @@ func loadConfigForReload(data []byte, ov cliOverrides) (*Config, error) {
 	}
 	if ov.rootSet {
 		cfg.Root = ov.root
+	}
+	if !filepath.IsAbs(cfg.Root) && !ov.rootSet {
+		if rootSpecified && cfg.configAbsPath != "" {
+			cfg.Root = filepath.Join(filepath.Dir(cfg.configAbsPath), cfg.Root)
+		} else {
+			cfg.Root, _ = filepath.Abs(cfg.Root)
+		}
 	}
 	if ov.guestSet {
 		cfg.Guest = ov.guest

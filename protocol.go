@@ -28,6 +28,9 @@ func validateProtocol(cfg *Config) error {
 	if (cfg.WebDAVTLSCert == "") != (cfg.WebDAVTLSKey == "") {
 		return errors.New("Webd.WebDAV.TLSCert and TLSKey must be configured together")
 	}
+	if cfg.WebDAVTLSCert != "" && len(cfg.ACMEDomains) > 0 {
+		return errors.New("choose either manual TLS or ACME")
+	}
 	if cfg.WebDAVTLSCert == "" {
 		if len(cfg.ACMEDomains) == 0 {
 			return errors.New("HTTPS protocol requires Webd.ACME.Domains or paired manual certificate files")

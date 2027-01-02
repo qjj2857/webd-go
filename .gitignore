@@ -3,6 +3,7 @@ webd.conf
 webd.log
 *.acme
 *.acme-staging
+*.alidns
 .acme-*
 *.exe
 dist/
