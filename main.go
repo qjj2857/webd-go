@@ -64,6 +64,18 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 	srv.search.start()
 	go srv.stats.run()
 	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				srv.pruneVersions()
+			}
+		}
+	}()
 	var listeners []boundHTTP
 	var manager *certManager
 	var err error

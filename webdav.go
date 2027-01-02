@@ -207,7 +207,7 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 		return nil, err
 	}
 	body, _ := ctx.Value(uploadBodyKey{}).(*trackedBody)
-	return &davUploadFile{File: f, fs: fs, rel: rel, full: full, temp: tmp, body: body}, nil
+	return &davUploadFile{File: f, fs: fs, rel: rel, virtual: name, full: full, temp: tmp, body: body}, nil
 }
 
 type davFileInfo struct {
@@ -316,6 +316,7 @@ type davUploadFile struct {
 	*os.File
 	fs              secureDAVFS
 	rel, full, temp string
+	virtual         string
 	body            *trackedBody
 	writeErr        error
 }
@@ -348,6 +349,11 @@ func (f *davUploadFile) Close() error {
 	}
 	var backup string
 	if st, err := os.Lstat(f.full); err == nil {
+		if err := f.fs.server.archiveVersion(f.fs.user, f.virtual, f.fs.perms, f.full, f.rel, "webdav"); err != nil {
+			_ = os.Remove(f.temp)
+			return err
+		}
+
 		if !st.Mode().IsRegular() {
 			_ = os.Remove(f.temp)
 			return os.ErrPermission

@@ -104,6 +104,7 @@ type Config struct {
 	Shares        map[string]Share
 	Grants        []Grant
 	Admins        []string
+	VersionDays   map[string]int
 	ACMEEmail     string
 	ACMEDomains   []string
 	ACMEStaging   bool
@@ -277,6 +278,18 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			}
 		case "webd.admin":
 			cfg.Admins = append(cfg.Admins, toks[1:]...)
+		case "webd.versiondays":
+			if len(toks) != 3 {
+				return fmt.Errorf("Webd.VersionDays requires share ID and retention days")
+			}
+			days, err := strconv.Atoi(toks[2])
+			if err != nil || days < 0 || days > 3650 {
+				return fmt.Errorf("invalid Webd.VersionDays value")
+			}
+			if cfg.VersionDays == nil {
+				cfg.VersionDays = map[string]int{}
+			}
+			cfg.VersionDays[toks[1]] = days
 		case "webd.guest":
 			if len(toks) > 1 {
 				cfg.Guest = parsePerm(toks[1])

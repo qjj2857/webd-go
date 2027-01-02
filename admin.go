@@ -61,7 +61,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	for _, g := range live.grants {
 		grants = append(grants, map[string]string{"share": g.Share, "subject": g.Subject, "perms": g.Perms.String()})
 	}
-	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "config_version": version})
+	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "config_version": version})
 }
 func (s *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -95,12 +95,13 @@ type adminConfigGrant struct {
 	Perms   string `json:"perms"`
 }
 type adminConfigInput struct {
-	Version string              `json:"version"`
-	Users   []adminConfigUser   `json:"users"`
-	Groups  map[string][]string `json:"groups"`
-	Shares  []adminConfigShare  `json:"shares"`
-	Grants  []adminConfigGrant  `json:"grants"`
-	Admins  []string            `json:"admins"`
+	Version     string              `json:"version"`
+	Users       []adminConfigUser   `json:"users"`
+	Groups      map[string][]string `json:"groups"`
+	Shares      []adminConfigShare  `json:"shares"`
+	Grants      []adminConfigGrant  `json:"grants"`
+	Admins      []string            `json:"admins"`
+	VersionDays map[string]int      `json:"version_days"`
 }
 
 func (s *Server) configVersion() (string, error) {
@@ -148,6 +149,9 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	if err = dec.Decode(&trailing); err != io.EOF {
 		httpErr(w, 400, "config body must contain one JSON object")
 		return
+	}
+	if in.VersionDays == nil {
+		in.VersionDays = cloneIntMap(s.liveCfg().versionDays)
 	}
 	if in.Version == "" {
 		httpErr(w, 400, "missing config version")
@@ -299,6 +303,15 @@ func validateAdminInput(in adminConfigInput) error {
 			return fmt.Errorf("invalid grant permissions")
 		}
 	}
+
+	for key, days := range in.VersionDays {
+		if days < 0 || days > 3650 {
+			return fmt.Errorf("version retention out of range")
+		}
+		if key != "root" && !shares[key] {
+			return fmt.Errorf("version policy references unknown share")
+		}
+	}
 	seen := map[string]bool{}
 	for _, a := range in.Admins {
 		if !users[a] || seen[a] {
@@ -336,7 +349,7 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 	var lines []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(old), "\r\n", "\n"), "\n") {
 		key := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") {
+		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") {
 			continue
 		}
 		lines = append(lines, line)
@@ -378,6 +391,16 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 		args = append(args, quoteConfig(v))
 	}
 	lines = append(lines, strings.Join(args, " "))
+	ids := make([]string, 0, len(in.VersionDays))
+	for id := range in.VersionDays {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if in.VersionDays[id] > 0 {
+			lines = append(lines, fmt.Sprintf("Webd.VersionDays %s %d", quoteConfig(id), in.VersionDays[id]))
+		}
+	}
 	return []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"), nil
 }
 func atomicConfigReplace(path string, data []byte) error {

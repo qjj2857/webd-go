@@ -135,6 +135,8 @@ Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/
 .\scripts\WebDAV.ps1 Disconnect -Drive W -Server dav.example.com -Port 9213
 ```
 
+开启 `Webd.VersionDays <共享ID或root> <保留天数>` 后，`.webd-versions` 中每个快照文件名都可直接识别 UTC 原文件修改时间、来源（`web` 或 `webdav`）、原始虚拟路径和随机版本 ID，格式为 `YYYYMMDDTHHMMSS.nnnnnnnnnZ__来源__路径__ID`。路径用 `__` 分隔目录；文件名中的 `_` 和 Windows 禁止字符使用 `%HH` 可逆编码，中文、空格保持明文。旁边的 `.json` sidecar 记录完整精度和文件大小；文件名日期是被归档文件的原始修改时间，快照创建时间另存 `created`。`GET /api/versions?path=...` 返回 `name`、`path`、`modified`、`source`、`created`、`size` 及兼容恢复用的 `id`。历史记录只在覆盖/恢复前创建，新的上传会显示其来源。
+
 管理员可在网页后台编辑用户、用户组成员、共享目录、授权和管理员名单。保存采用配置文件 SHA-256 版本校验并发冲突、`.bak` 备份和同目录原子替换；密码留空表示保留原密码，密码不会由概览 API 回传。配置写入只允许 HTTPS 或服务器本机连接。共享授权和账号保存后热重载；监听、共享物理目录等重启项会提示。请先复制备份配置，避免编辑器并行修改造成版本冲突。
 
 Windows 可在管理员 PowerShell 中安装服务（需提供配置文件绝对路径）：

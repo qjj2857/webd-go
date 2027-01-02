@@ -20,6 +20,7 @@ type liveConfig struct {
 	shares          map[string]Share
 	grants          []Grant
 	admins          []string
+	versionDays     map[string]int
 	guest           Perm
 	maxSpeed        int64
 	maxConnSpeed    int64
@@ -44,6 +45,13 @@ type ReloadReport struct {
 	GroupCount      int
 }
 
+func cloneIntMap(in map[string]int) map[string]int {
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
 func liveConfigFrom(cfg *Config) *liveConfig {
 	return &liveConfig{
 		users:           append([]User(nil), cfg.Users...),
@@ -51,6 +59,7 @@ func liveConfigFrom(cfg *Config) *liveConfig {
 		shares:          cloneShares(cfg.Shares),
 		grants:          append([]Grant(nil), cfg.Grants...),
 		admins:          append([]string(nil), cfg.Admins...),
+		versionDays:     cloneIntMap(cfg.VersionDays),
 		guest:           cfg.Guest,
 		maxSpeed:        cfg.MaxSpeed,
 		maxConnSpeed:    cfg.MaxConnSpeed,
@@ -72,6 +81,17 @@ func (s *Server) maxConnRate() int64 {
 	return s.live.Load().maxConnSpeed
 }
 
+func sameIntMap(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
 func sameStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

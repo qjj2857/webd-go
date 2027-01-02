@@ -148,6 +148,7 @@ type Server struct {
 	live          atomic.Pointer[liveConfig]
 	confMu        sync.Mutex // serializes config file read/rewrite (reload vs save bans)
 	adminConfigMu sync.Mutex // serializes admin config save + reload transactions
+	versionMu     sync.Mutex
 	search        *searchIndex
 	mu            sync.Mutex
 	sessions      map[string]session
@@ -414,6 +415,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/admin/config":
 		s.handleAdminConfig(w, r)
 		return
+	case "/api/versions":
+		s.handleVersions(w, r)
+		return
+	case "/api/version/restore":
+		s.handleVersionRestore(w, r)
+		return
 	case "/api/lanip":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			httpErr(w, 405, "method not allowed")
@@ -667,7 +674,7 @@ func (s *Server) resolve(p string, perm Perm) (rel, full string, code int) {
 	}
 	// .Trash and dot-files are private no matter how they are reached
 	// (direct URL, symlink or directory junction inside the root).
-	if isTrash(rel) || isTrash(rr) {
+	if isTrash(rel) || isTrash(rr) || isVersionStore(rel) || isVersionStore(rr) {
 		dlog("reject path %q: trash is private", p)
 		return "", "", 400
 	}
@@ -676,6 +683,14 @@ func (s *Server) resolve(p string, perm Perm) (rel, full string, code int) {
 		return "", "", 404
 	}
 	return rel, full, 0
+}
+
+func isVersionStore(rel string) bool {
+	first := strings.Split(filepath.ToSlash(rel), "/")[0]
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(first, ".webd-versions")
+	}
+	return first == ".webd-versions"
 }
 
 // validWinName rejects Windows device names and names ending with a dot or space.
@@ -1213,6 +1228,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// before the new content is moved into place.
 	var backupPath string
 	if targetExists {
+		if berr := s.archiveVersion(user, r.URL.Path, perm, full, rel, "web"); berr != nil {
+			_ = os.Remove(tmpName)
+			internalErr(w, "archive file version "+rel, berr)
+			return
+		}
 		dest, trashRel, berr := s.moveToTrash(full, rel)
 		if berr != nil {
 			os.Remove(tmpName)
