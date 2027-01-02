@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>webd</title>
+<title>文件网盘</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="apple-touch-icon" href="/favicon.ico">
 <style>
@@ -307,7 +307,7 @@ a.nm{display:block}
 <header class="topbar">
   <div class="brand">
     <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5m-2.5-2.5L12 11l2.5 2.5"/></svg></div>
-    <span>webd</span>
+    <span id="brandText">文件网盘</span>
   </div>
   <nav class="crumbs" id="crumbs" aria-label="路径"></nav>
   <div class="search-box" id="searchBox">
@@ -546,7 +546,7 @@ async function openAdminPanel() {
   dlg.appendChild(el('h3','dlg-title','管理概览'));
   const content = el('div','dlg-sub','正在读取管理数据…'); dlg.appendChild(content);
   const editTitle=el('h4','','账号与共享配置（JSON）');dlg.appendChild(editTitle);
-  const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。private 为 true 时启用私人空间。version_days 使用共享 ID 或 root 作为键，数值单位为天，0 表示关闭。保存会备份 webd.conf.bak。仅 HTTPS 或服务器本机连接可保存。');dlg.appendChild(hint);
+  const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。private 启用私人空间；trash_days 和 version_days 单位为天，0 表示不自动清理。browser_title 配置浏览器标签文字，brand_text 配置左上角文字。保存会备份当前配置文件。');dlg.appendChild(hint);
   const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
   const auditBox=el('section','admin-section');auditBox.appendChild(el('h4','','最近文件操作审计'));const auditRows=el('div','admin-rows');auditBox.appendChild(auditRows);dlg.appendChild(auditBox);
   const act = el('div','dlg-actions');
@@ -585,7 +585,7 @@ async function openAdminPanel() {
       const j = await r.json().catch(()=>({}));
       if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
       window.adminConfigVersion=j.config_version;
-      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],private:!!j.private,version_days:j.version_days||{}},null,2);
+      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],private:!!j.private,trash_days:j.trash_days||0,browser_title:j.browser_title||'',brand_text:j.brand_text||'',version_days:j.version_days||{}},null,2);
       await loadAudit();
       content.className = 'admin-overview'; content.innerHTML = '';
       const addSection = (title, rows) => {
@@ -599,6 +599,7 @@ async function openAdminPanel() {
       addSection(`用户（${j.users.length}）`, j.users.map(u => `${u.name} · ${u.perms || '无权限'}${u.groups?.length ? ' · ' + u.groups.join(', ') : ''}`));
       addSection(`用户组（${j.groups.length}）`, j.groups);
       addSection(`共享目录（${j.shares.length}）`, j.shares.map(s => `${s.name || s.id} · ${s.root}`));
+      addSection('保留策略', [`回收站：${j.trash_days>0?j.trash_days+' 天':'不自动清理'}`,`旧版本：${Object.entries(j.version_days||{}).filter(([,d])=>d>0).map(([k,d])=>`${k} ${d} 天`).join('、')||'不自动清理'}`]);
       addSection('服务', [`WebDAV：${j.webdav ? j.webdav_listen.join(', ') : '未启用'}`, `管理员：${j.admins.join(', ') || '未配置'}`]);
     } catch (e) {
       content.className = 'dlg-err'; content.textContent = e.message || '读取管理数据失败';
@@ -864,7 +865,7 @@ function clearSearchState() {
   const inp = $('searchInput'); if (inp) inp.value = '';
   const clr = $('searchClear'); if (clr) clr.hidden = true;
   const card = $('listCard'); if (card) card.classList.remove('searching');
-  document.title = (state.path === '/' ? '' : segsOfPath(state.path).pop() + ' - ') + 'webd';
+  document.title = (state.path === '/' ? '' : segsOfPath(state.path).pop() + ' - ') + (window.webdDefaultTitle||'文件网盘');
 }
 function exitSearch(reload = true) {
   clearSearchState();
@@ -913,7 +914,7 @@ async function doSearch(q, offset, quiet, scope) {
     s.results = j.results || []; s.total = j.total || 0; s.offset = j.offset || 0; s.limit = j.limit || 50;
     s.hasMore = !!j.hasMore; s.indexing = !!j.indexing; s.ready = j.ready !== false; s.phase = j.phase || '';
     s.indexed = j.indexed || 0; s.loading = false; s.err = '';
-    document.title = q + ' - 搜索 - webd';
+    document.title = q + ' - 搜索 - ' + (window.webdDefaultTitle||'文件网盘');
     renderList();
     if (s.indexing && s.active && seq === s.seq) {
       s.poll = setTimeout(() => { if (s.active && s.q === q && seq === s.seq) doSearch(q, s.offset, true); }, 900);
@@ -1039,6 +1040,7 @@ $('searchInput').addEventListener('keydown', (e) => {
 $('searchClear').onclick = () => { const inp = $('searchInput'); inp.value = ''; exitSearch(true); inp.focus(); };
 
 /* ---------- load list ---------- */
+async function loadUIConfig(){try{const r=await fetch('/api/ui-config',{cache:'no-store'});if(!r.ok)return;const c=await r.json();const title=c.browser_title||'文件网盘';document.title=title;$('brandText').textContent=c.brand_text||'文件网盘';window.webdDefaultTitle=title}catch{}}
 async function loadList() {
   let p = '/'; const raw = location.hash.slice(1);
   if (raw && raw !== '/') p = '/' + segsOfPath(decodeURIComponent(raw)).join('/') + '/';
@@ -1063,7 +1065,7 @@ async function loadList() {
     const names = new Set(state.entries.map(e => e.name));
     for (const n of [...state.selected]) if (!names.has(n)) state.selected.delete(n);
     updateAuthUI(); updateSearchVisibility(); renderList();
-    document.title = (p === '/' ? '' : segsOfPath(p).pop() + ' - ') + 'webd';
+    document.title = (p === '/' ? '' : segsOfPath(p).pop() + ' - ') + (window.webdDefaultTitle||'文件网盘');
   } catch (e) {
     state.loading = false; state.entries = []; renderList(); toast('网络错误', 'err');
   }
@@ -1548,7 +1550,7 @@ document.addEventListener('paste', e => {
 /* init */
 renderCrumbs(); renderToolbar();
 if (!location.hash || location.hash === '#') location.hash = '#/';
-loadList();
+loadUIConfig();loadList();
 </script>
 </body>
 </html>

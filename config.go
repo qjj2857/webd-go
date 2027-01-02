@@ -105,6 +105,9 @@ type Config struct {
 	Grants        []Grant
 	Admins        []string
 	VersionDays   map[string]int
+	TrashDays     int
+	BrowserTitle  string
+	BrandText     string
 	Private       bool
 	ACMEEmail     string
 	ACMEDomains   []string
@@ -279,6 +282,23 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			}
 		case "webd.admin":
 			cfg.Admins = append(cfg.Admins, toks[1:]...)
+		case "webd.trashdays":
+			if len(toks) != 2 {
+				return fmt.Errorf("Webd.TrashDays requires days")
+			}
+			days, err := strconv.Atoi(toks[1])
+			if err != nil || days < 0 || days > 3650 {
+				return fmt.Errorf("invalid Webd.TrashDays value")
+			}
+			cfg.TrashDays = days
+		case "webd.browsertitle":
+			if len(toks) > 1 {
+				cfg.BrowserTitle = toks[1]
+			}
+		case "webd.brandtext":
+			if len(toks) > 1 {
+				cfg.BrandText = toks[1]
+			}
 		case "webd.private":
 			cfg.Private = len(toks) > 1 && parseBool(toks[1])
 		case "webd.versiondays":
@@ -390,20 +410,29 @@ func loadConfigPath(explicit string) (*Config, error) {
 		return nil, errHelp
 	}
 
-	// Configuration file: explicit -c, otherwise ./webd.conf or /etc/webd.conf.
+	// Configuration file: explicit -c, otherwise ./web-go.conf (legacy ./webd.conf fallback) or /etc/web-go.conf.
 	if confPath != "" {
 		cfg.Path = confPath
 		if err := loadConfigFile(cfg, confPath); err != nil {
 			return nil, fmt.Errorf("load config: %w", err)
 		}
 	} else {
-		if _, err := os.Stat("webd.conf"); err == nil {
-			cfg.Path = "webd.conf"
-			if err := loadConfigFile(cfg, "webd.conf"); err != nil {
+		configName := "web-go.conf"
+		if _, err := os.Stat(configName); err != nil {
+			if _, legacyErr := os.Stat("webd.conf"); legacyErr == nil {
+				configName = "webd.conf"
+			}
+		}
+		if _, err := os.Stat(configName); err == nil {
+			cfg.Path = configName
+			if err := loadConfigFile(cfg, configName); err != nil {
 				return nil, err
 			}
 		} else if runtime.GOOS != "windows" {
-			if _, err := os.Stat("/etc/webd.conf"); err == nil {
+			if _, err := os.Stat("/etc/web-go.conf"); err == nil {
+				cfg.Path = "/etc/web-go.conf"
+				_ = loadConfigFile(cfg, "/etc/web-go.conf")
+			} else if _, err := os.Stat("/etc/webd.conf"); err == nil {
 				cfg.Path = "/etc/webd.conf"
 				_ = loadConfigFile(cfg, "/etc/webd.conf")
 			}
@@ -479,7 +508,7 @@ func loadConfigPath(explicit string) (*Config, error) {
 	}
 	cfg.cli = ov
 	if cfg.Path == "" {
-		cfg.Path = "webd.conf"
+		cfg.Path = "web-go.conf"
 	}
 
 	abs, err := filepath.Abs(cfg.Root)

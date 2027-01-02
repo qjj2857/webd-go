@@ -1,4 +1,4 @@
-# webd-go 配置文件，UTF-8 编码
+# web-go.conf 配置文件，UTF-8 编码
 # 以 # 开头的行是注释；含空格的路径用英文双引号包起来。
 
 # 共享根目录（不写时默认就是下一级 web 目录）
@@ -13,12 +13,13 @@ Webd.Root "web"
 Webd.Listen 9212
 # Webd.Listen [::]:9212,Dual
 
-# WebDAV 独立监听，默认关闭。启用后未配置监听地址时默认使用 9213。
+# WebDAV 独立监听，默认关闭。启用后未配置监听地址时默认使用 9213；端口可自行设置。
 # WebDAV 复用下方 Webd.User / Webd.Guest 认证及共享目录。
 # WebDAV 与网页权限映射：PROPFIND=l，GET/HEAD=r，PUT/MKCOL/LOCK=u，
 # UNLOCK/PROPPATCH=u，DELETE=m，MOVE=mu，COPY=rlmu。禁止跨共享复制和移动。
 # Webd.WebDAV true
 # Webd.WebDAV.Listen 9213
+# Webd.WebDAV.Listen 0.0.0.0:8443  # HTTPS 端口可配置，不固定为 443
 
 # 配置证书和私钥后 WebDAV 监听使用 HTTPS；两项必须同时配置。
 # 相对路径相对于 webd.conf 所在目录。证书可使用 PEM fullchain。
@@ -37,6 +38,17 @@ Webd.Listen 9212
 # 首次签发失败时启动终止，不回退 HTTP。之后每 12 小时检查续期。
 # 账户和证书状态保存到配置文件名加 .acme 或 .acme-staging；
 # Windows 使用当前运行账户 DPAPI，Unix 使用 0600 明文文件，目录须限制权限。
+
+# 回收站保留天数：0 或不设置表示不自动清理，范围 1–3650。
+# Webd.TrashDays 30
+
+# 网页浏览器标签文字和左上角品牌文字；留空/不设置使用默认文字。
+# Webd.BrowserTitle "公司文件中心"
+# Webd.BrandText "研发资料库"
+
+# 旧版本按共享设置保留期限，0 表示关闭该共享的版本归档。
+# Webd.VersionDays docs 90
+# Webd.VersionDays root 30
 
 # 用户权限、用户名、密码
 # 权限: r=读取 l=列目录 u=上传/编辑保存 m=删除/重命名/移动 S=显示隐藏文件 D=仅前端下载链接加 download 属性（兼容保留，服务端不限制）

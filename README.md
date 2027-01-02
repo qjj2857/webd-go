@@ -62,12 +62,12 @@
 
 ## 下载与发布
 
-从 [GitHub Releases](https://github.com/qjj2857/webd-go/releases/latest) 下载对应平台的压缩包。压缩包已附带默认 `webd.conf`，解压后即可直接运行：
+从 [GitHub Releases](https://github.com/qjj2857/webd-go/releases/latest) 下载对应平台的压缩包。压缩包已附带默认 `web-go.conf`，解压后即可直接运行：
 
 - Windows：双击 `webd-go.exe`（无控制台窗口、带托盘 GUI），或运行 `webd-go-console.exe` 查看控制台日志
 - Linux：运行 `./webd-go`（如无执行权限先执行 `chmod +x webd-go`）
 
-默认监听 `9212` 端口，共享目录为程序同级的 `web` 文件夹（不存在会自动创建）。默认示例账号为 `admin` / `yourpassword`，对外使用前请先修改 `webd.conf` 中的密码与权限。
+默认监听 `9212` 端口，共享目录为程序同级的 `web` 文件夹（不存在会自动创建）。默认示例账号为 `admin` / `yourpassword`，对外使用前请先修改 `web-go.conf` 中的密码与权限。
 
 ## 功能一览
 
@@ -123,7 +123,7 @@ Webd.WebDAV.TLSCert "cert/fullchain.pem"
 Webd.WebDAV.TLSKey "cert/privatekey.pem"
 ```
 
-`Webd.WebDAV` 默认关闭；未指定 `Webd.WebDAV.Listen` 时默认监听 `9213`。证书相对路径以 `webd.conf` 所在目录为基准。Windows 可尝试映射 `https://服务器:端口/`（证书需由客户端现有信任链认可）；尚未完成 Windows 10/11 原生客户端与 Office 的实机验收。Windows WebClient 默认文件大小限制和大目录行为仍由客户端决定；超限文件使用网页端。
+`Webd.WebDAV` 默认关闭；未指定 `Webd.WebDAV.Listen` 时默认监听 `9213`。证书相对路径以 `web-go.conf`（或 `-c` 指定配置文件）所在目录为基准。HTTPS 端口由 `Webd.WebDAV.Listen` 设置，可配置 `8443` 等端口，不固定为 443。Windows 可尝试映射 `https://服务器:端口/`（证书需由客户端现有信任链认可）；尚未完成 Windows 10/11 原生客户端与 Office 的实机验收。Windows WebClient 默认文件大小限制和大目录行为仍由客户端决定；超限文件使用网页端。
 
 手动 PEM 每分钟重新加载，文件不匹配或过期时保留旧证书。自动模式请参考 [webd.conf.example](webd.conf.example) 的 Webd.ACME 配置。使用受限域名的阿里云 RAM 账号，仅向服务进程提供环境变量，不要将密钥放入配置文件、启动参数或日志。服务启动时若无可用证书，必须先成功签发才能启动 WebDAV。每 12 小时检查，在剩余有效期少于总时长三分之一或 30 天（取较小值）时续期。更改域名、账户设置或监听地址需重启。测试环境和正式环境分开存储，切换 Windows 运行账户前需考虑 DPAPI 账户绑定。自动模式只用于 WebDAV，不会将网页监听自动改成 HTTPS。尚未实测公网签发。
 
@@ -160,7 +160,7 @@ Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/
 Windows 可在管理员 PowerShell 中安装服务（需提供配置文件绝对路径）：
 
 ```powershell
-.\\webd-go.exe service-install -c C:\\webd\\webd.conf
+.\\webd-go.exe service-install -c C:\\webd\\web-go.conf
 .\\webd-go.exe service-start
 .\\webd-go.exe service-stop
 .\\webd-go.exe service-uninstall
@@ -200,8 +200,8 @@ GOOS=linux GOARCH=amd64 go build -o webd-go .
 ## 运行
 
 ```bash
-webd-go.exe                          # 读取当前目录 webd.conf（找不到则读 /etc/webd.conf）
-webd-go.exe -c D:\webd\webd.conf     # 指定配置文件
+webd-go.exe                          # 读取当前目录 web-go.conf，兼容回退 webd.conf
+webd-go.exe -c D:\webd\web-go.conf     # 指定配置文件
 webd-go -w /mnt/sda1 -l 9212 -u rlum:admin:pass -g rl
 ```
 
@@ -209,9 +209,9 @@ webd-go -w /mnt/sda1 -l 9212 -u rlum:admin:pass -g rl
 
 程序会在控制台/GUI 中提示实际监听地址；访问 `http://局域网IP:端口/` 进入网盘。如果只监听回环地址（如 `-l 127.0.0.1:9212`），只显示 `http://127.0.0.1:端口/` 且二维码不会填入局域网 IP；监听指定网卡地址时优先显示该地址。
 
-## 配置 `webd.conf`
+## 配置 `web-go.conf`
 
-UTF-8 编码，`#` 开头为注释，含空格的路径用英文双引号包起来。示例见 `webd.conf.example`。
+UTF-8 编码，`#` 开头为注释，含空格的路径用英文双引号包起来。示例见 `webd.conf.example`。未指定 `-c` 时先读取当前目录 `web-go.conf`，找不到则回退旧 `webd.conf`；Linux 也支持 `/etc/web-go.conf` 和旧 `/etc/webd.conf`。
 
 在 Windows GUI 中点击 `重载配置`（或托盘右键 → `重载配置`）可让大部分配置立即生效而无需重启：用户、访客权限、下载限速、根目录上传开关、可信域名 `Webd.Host`、浏览器、调试日志都会实时应用；只有 `Webd.Root`（共享目录）、`Webd.Listen`（监听地址）、`Webd.Hide`（隐藏窗口/托盘）需要重启，重载时不会改动它们。重载前会确认读取到的配置在读取期间未被修改（两次读取一致且大小/修改时间稳定），如果编辑器还在保存会提示稍后重试，请保存完成后再点重载。
 
@@ -238,6 +238,10 @@ Webd.MaxConnSpeed 200K  # 单个连接/单个 wget 最大速度，每个请求�
 # 确实需要 curl 等直接上传到根目录时，再手动取消注释下面这行开启
 # Webd.AllowRootUpload
 
+# Webd.TrashDays 30   # 回收站保留 30 天；0 或不写表示不自动清理
+# Webd.VersionDays root 90 # 旧版本保留 90 天；虚拟共享配置时用共享 ID
+# Webd.BrowserTitle "公司文件中心" # 浏览器标签显示文字
+# Webd.BrandText "研发资料库" # 网页左上角显示文字
 # Webd.Hide           # 隐藏窗口和托盘（后台运行，仅 Windows 生效）
 # Webd.Browser "C:\Program Files\Mozilla Firefox\firefox.exe"
 # Webd.Debug          # 调试模式：写 webd.log
@@ -254,7 +258,7 @@ Webd.MaxConnSpeed 200K  # 单个连接/单个 wget 最大速度，每个请求�
 | S | 显示和访问以 `.` 开头的隐藏文件（`.Trash` 除外，回收站对任何人始终不可见） |
 | D | 保留兼容位：仅前端给下载链接加 `download` 属性，服务端不做额外限制（没有该位也能下载） |
 
-`Webd.Guest 0` 可完全禁用访客；原版的 `T`（网页播放）保留兼容但不生效。
+`Webd.TrashDays` 和 `Webd.VersionDays` 取值范围为 0–3650 天；回收站默认不自动清理，版本按共享 ID 或 `root` 分别配置。管理员后台会显示当前保留期限，网页标签和左上角品牌文字可通过 `Webd.BrowserTitle`、`Webd.BrandText` 配置。`Webd.Guest 0` 可完全禁用访客；原版的 `T`（网页播放）保留兼容但不生效。
 
 访客与登录规则：
 

@@ -21,6 +21,9 @@ type liveConfig struct {
 	grants          []Grant
 	admins          []string
 	versionDays     map[string]int
+	trashDays       int
+	browserTitle    string
+	brandText       string
 	private         bool
 	guest           Perm
 	maxSpeed        int64
@@ -55,12 +58,13 @@ func cloneIntMap(in map[string]int) map[string]int {
 }
 func liveConfigFrom(cfg *Config) *liveConfig {
 	return &liveConfig{
-		users:           append([]User(nil), cfg.Users...),
-		groups:          cloneGroups(cfg.Groups),
-		shares:          cloneShares(cfg.Shares),
-		grants:          append([]Grant(nil), cfg.Grants...),
-		admins:          append([]string(nil), cfg.Admins...),
-		versionDays:     cloneIntMap(cfg.VersionDays),
+		users:       append([]User(nil), cfg.Users...),
+		groups:      cloneGroups(cfg.Groups),
+		shares:      cloneShares(cfg.Shares),
+		grants:      append([]Grant(nil), cfg.Grants...),
+		admins:      append([]string(nil), cfg.Admins...),
+		versionDays: cloneIntMap(cfg.VersionDays),
+		trashDays:   cfg.TrashDays, browserTitle: cfg.BrowserTitle, brandText: cfg.BrandText,
 		private:         cfg.Private,
 		guest:           cfg.Guest,
 		maxSpeed:        cfg.MaxSpeed,

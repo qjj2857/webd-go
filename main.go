@@ -61,6 +61,8 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 		}
 	}()
 	srv := newServer(cfg)
+	srv.pruneTrash()
+	srv.pruneVersions()
 	srv.search.start()
 	go srv.stats.run()
 	done := make(chan struct{})
@@ -73,6 +75,7 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 				return
 			case <-ticker.C:
 				srv.pruneVersions()
+				srv.pruneTrash()
 			}
 		}
 	}()

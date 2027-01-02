@@ -381,6 +381,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/search/status":
 		s.handleSearchStatus(w, r)
 		return
+	case "/api/ui-config":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			httpErr(w, 405, "method not allowed")
+			return
+		}
+		lc := s.liveCfg()
+		writeJSON(w, 200, map[string]any{"browser_title": lc.browserTitle, "brand_text": lc.brandText, "trash_days": lc.trashDays, "version_days": lc.versionDays})
+		return
 	case "/api/me":
 		perm, user, logged, _ := s.auth(r)
 		writeJSON(w, 200, map[string]any{"perms": perm.String(), "user": user, "logged": logged})
