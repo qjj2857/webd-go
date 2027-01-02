@@ -157,7 +157,7 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 type uploadBodyKey struct{}
 
 type trackedBody struct {
-	http.ReadCloser
+	io.ReadCloser
 	mu  sync.Mutex
 	err error
 }
