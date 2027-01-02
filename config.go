@@ -109,6 +109,7 @@ type Config struct {
 	BrowserTitle  string
 	BrandText     string
 	Private       bool
+	PrivateQuotas map[string]int64
 	ACMEEmail     string
 	ACMEDomains   []string
 	ACMEStaging   bool
@@ -282,6 +283,18 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			}
 		case "webd.admin":
 			cfg.Admins = append(cfg.Admins, toks[1:]...)
+		case "webd.privatequota":
+			if len(toks) != 3 {
+				return fmt.Errorf("Webd.PrivateQuota requires username and bytes")
+			}
+			size, err := strconv.ParseInt(toks[2], 10, 64)
+			if err != nil || size < 0 {
+				return fmt.Errorf("invalid Webd.PrivateQuota value")
+			}
+			if cfg.PrivateQuotas == nil {
+				cfg.PrivateQuotas = map[string]int64{}
+			}
+			cfg.PrivateQuotas[toks[1]] = size
 		case "webd.trashdays":
 			if len(toks) != 2 {
 				return fmt.Errorf("Webd.TrashDays requires days")

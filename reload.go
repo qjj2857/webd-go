@@ -25,6 +25,7 @@ type liveConfig struct {
 	browserTitle    string
 	brandText       string
 	private         bool
+	privateQuotas   map[string]int64
 	guest           Perm
 	maxSpeed        int64
 	maxConnSpeed    int64
@@ -49,6 +50,13 @@ type ReloadReport struct {
 	GroupCount      int
 }
 
+func cloneInt64Map(in map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
 func cloneIntMap(in map[string]int) map[string]int {
 	out := make(map[string]int, len(in))
 	for k, v := range in {
@@ -64,7 +72,7 @@ func liveConfigFrom(cfg *Config) *liveConfig {
 		grants:      append([]Grant(nil), cfg.Grants...),
 		admins:      append([]string(nil), cfg.Admins...),
 		versionDays: cloneIntMap(cfg.VersionDays),
-		trashDays:   cfg.TrashDays, browserTitle: cfg.BrowserTitle, brandText: cfg.BrandText,
+		trashDays:   cfg.TrashDays, browserTitle: cfg.BrowserTitle, brandText: cfg.BrandText, privateQuotas: cloneInt64Map(cfg.PrivateQuotas),
 		private:         cfg.Private,
 		guest:           cfg.Guest,
 		maxSpeed:        cfg.MaxSpeed,

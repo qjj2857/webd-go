@@ -119,6 +119,26 @@ func TestAdminRewriteRetentionAndBrandRoundTrip(t *testing.T) {
 	if cfg.TrashDays != 45 || cfg.VersionDays["root"] != 90 || cfg.BrowserTitle != title || cfg.BrandText != brand {
 		t.Fatalf("%+v", cfg)
 	}
+	quota := int64(1234)
+	in.PrivateQuotas = &map[string]int64{"admin": quota}
+	out, err = rewriteAdminConfig(out, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = &Config{}
+	if err = loadConfigReader(cfg, strings.NewReader(string(out))); err != nil || cfg.PrivateQuotas["admin"] != quota {
+		t.Fatalf("quota round trip %+v %v", cfg, err)
+	}
+	emptyQuotas := map[string]int64{}
+	in.PrivateQuotas = &emptyQuotas
+	out, err = rewriteAdminConfig(out, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = &Config{}
+	if err = loadConfigReader(cfg, strings.NewReader(string(out))); err != nil || len(cfg.PrivateQuotas) != 0 {
+		t.Fatalf("clear quota %+v %v", cfg, err)
+	}
 	empty := ""
 	in.BrowserTitle = &empty
 	in.BrandText = &empty

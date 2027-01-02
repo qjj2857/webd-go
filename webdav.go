@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/webdav"
@@ -53,6 +54,10 @@ func (s *Server) webDAVHandler() http.Handler {
 				return
 			}
 			perm = up.perms
+			if route == "@users" && r.Method != "OPTIONS" && r.Method != "GET" && r.Method != "HEAD" && r.Method != "PROPFIND" {
+				http.Error(w, "read-only private view", 403)
+				return
+			}
 			if route == "@users" {
 				s.auditPrivateRead(user, "webdav", up, clientIP(r))
 			}
@@ -86,7 +91,8 @@ func (s *Server) webDAVHandler() http.Handler {
 			return
 		}
 		shared := len(live.shares) > 0 || route != ""
-		if strings.Contains(r.URL.Path, "\\") || (required&(PermM|PermU) != 0 && davProtectedRoot(r.URL.Path, shared)) {
+		privateRootWrite := route == "@private" && path.Clean(r.URL.Path) == "/@private"
+		if strings.Contains(r.URL.Path, "\\") || (required&(PermM|PermU) != 0 && (davProtectedRoot(r.URL.Path, shared) && route != "@private" || privateRootWrite)) {
 			http.Error(w, "protected root", 403)
 			return
 		}
@@ -108,7 +114,9 @@ func (s *Server) webDAVHandler() http.Handler {
 			ls, _ := personal.LoadOrStore(user, webdav.NewMemLS())
 			requestDAV.LockSystem = ls.(webdav.LockSystem)
 		}
-		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user, ip: clientIP(r)}
+		quotaExceededFlag := &atomic.Bool{}
+		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user, ip: clientIP(r), quotaExceeded: quotaExceededFlag}
+		w = davQuotaWriter{ResponseWriter: w, quota: quotaExceededFlag}
 		if r.Method == "PUT" {
 			tracked := &trackedBody{ReadCloser: r.Body}
 			r = r.Clone(context.WithValue(r.Context(), uploadBodyKey{}, tracked))
@@ -137,10 +145,22 @@ func davProtectedRoot(name string, shared bool) bool {
 }
 
 type secureDAVFS struct {
-	server *Server
-	perms  Perm
-	user   string
-	ip     string
+	server        *Server
+	perms         Perm
+	user          string
+	ip            string
+	quotaExceeded *atomic.Bool
+}
+type davQuotaWriter struct {
+	http.ResponseWriter
+	quota *atomic.Bool
+}
+
+func (w davQuotaWriter) WriteHeader(code int) {
+	if code == http.StatusMethodNotAllowed && w.quota != nil && w.quota.Load() {
+		code = 507
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 func (fs secureDAVFS) resolved(name string) (string, string, error) {
@@ -206,7 +226,7 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 		}
 		return f, nil
 	}
-	if !fs.perms.Has(PermU) || rel == "" || (path.Dir(rel) == "." && !fs.server.liveCfg().allowRootUpload) {
+	if !fs.perms.Has(PermU) || rel == "" || ((path.Dir(rel) == "." && !fs.server.liveCfg().allowRootUpload) && !isPrivateStore(rel)) {
 		return nil, os.ErrPermission
 	}
 	if st, err := os.Stat(full); err == nil && st.IsDir() {
@@ -395,6 +415,27 @@ func (f *davUploadFile) Close() error {
 	if f.writeErr != nil || (f.body != nil && f.body.failed()) {
 		_ = os.Remove(f.temp)
 		return errors.New("incomplete WebDAV upload discarded")
+	}
+	up, code := f.fs.server.resolveUserPathInfo(f.fs.user, f.virtual, f.fs.perms)
+	if code != 0 {
+		return os.ErrPermission
+	}
+	quotaUnlock, quotaErr := f.fs.server.lockPrivateWrite(f.fs.user, up)
+	if quotaErr != nil {
+		_ = os.Remove(f.temp)
+		return quotaErr
+	}
+	defer quotaUnlock()
+	tmpInfo, quotaErr := os.Stat(f.temp)
+	if quotaErr == nil {
+		quotaErr = f.fs.server.checkPrivateQuota(f.fs.user, up, tmpInfo.Size())
+	}
+	if quotaErr != nil {
+		_ = os.Remove(f.temp)
+		if strings.Contains(quotaErr.Error(), "quota exceeded") && f.fs.quotaExceeded != nil {
+			f.fs.quotaExceeded.Store(true)
+		}
+		return quotaErr
 	}
 	var backup string
 	if st, err := os.Lstat(f.full); err == nil {

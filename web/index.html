@@ -585,7 +585,7 @@ async function openAdminPanel() {
       const j = await r.json().catch(()=>({}));
       if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
       window.adminConfigVersion=j.config_version;
-      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],private:!!j.private,trash_days:j.trash_days||0,browser_title:j.browser_title||'',brand_text:j.brand_text||'',version_days:j.version_days||{}},null,2);
+      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],private:!!j.private,private_quotas:j.private_quotas||{},trash_days:j.trash_days||0,browser_title:j.browser_title||'',brand_text:j.brand_text||'',version_days:j.version_days||{}},null,2);
       await loadAudit();
       content.className = 'admin-overview'; content.innerHTML = '';
       const addSection = (title, rows) => {
@@ -599,7 +599,7 @@ async function openAdminPanel() {
       addSection(`用户（${j.users.length}）`, j.users.map(u => `${u.name} · ${u.perms || '无权限'}${u.groups?.length ? ' · ' + u.groups.join(', ') : ''}`));
       addSection(`用户组（${j.groups.length}）`, j.groups);
       addSection(`共享目录（${j.shares.length}）`, j.shares.map(s => `${s.name || s.id} · ${s.root}`));
-      addSection('保留策略', [`回收站：${j.trash_days>0?j.trash_days+' 天':'不自动清理'}`,`旧版本：${Object.entries(j.version_days||{}).filter(([,d])=>d>0).map(([k,d])=>`${k} ${d} 天`).join('、')||'不自动清理'}`]);
+      addSection('保留策略', [`回收站：${j.trash_days>0?j.trash_days+' 天':'不自动清理'}`,`旧版本：${Object.entries(j.version_days||{}).filter(([,d])=>d>0).map(([k,d])=>`${k} ${d} 天`).join('、')||'不自动清理'}`,`私人空间配额：${Object.entries(j.private_quotas||{}).map(([u,b])=>`${u} ${(b/1073741824).toFixed(2)} GiB`).join('、')||'不限额'}`]);
       addSection('服务', [`WebDAV：${j.webdav ? j.webdav_listen.join(', ') : '未启用'}`, `管理员：${j.admins.join(', ') || '未配置'}`]);
     } catch (e) {
       content.className = 'dlg-err'; content.textContent = e.message || '读取管理数据失败';

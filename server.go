@@ -140,22 +140,24 @@ const (
 )
 
 type Server struct {
-	cfg           *Config
-	root          string
-	rootReal      string
-	global        *pace
-	stats         *tracker
-	live          atomic.Pointer[liveConfig]
-	confMu        sync.Mutex // serializes config file read/rewrite (reload vs save bans)
-	adminConfigMu sync.Mutex // serializes admin config save + reload transactions
-	versionMu     sync.Mutex
-	auditMu       sync.Mutex
-	search        *searchIndex
-	mu            sync.Mutex
-	sessions      map[string]session
-	bans          map[string]time.Time
-	fails         map[string]failRec
-	bfail         map[string]failRec
+	cfg              *Config
+	root             string
+	rootReal         string
+	global           *pace
+	stats            *tracker
+	live             atomic.Pointer[liveConfig]
+	confMu           sync.Mutex // serializes config file read/rewrite (reload vs save bans)
+	adminConfigMu    sync.Mutex // serializes admin config save + reload transactions
+	versionMu        sync.Mutex
+	privateQuotaMu   sync.Mutex
+	privateUserLocks sync.Map
+	auditMu          sync.Mutex
+	search           *searchIndex
+	mu               sync.Mutex
+	sessions         map[string]session
+	bans             map[string]time.Time
+	fails            map[string]failRec
+	bfail            map[string]failRec
 }
 
 func newServer(cfg *Config) *Server {
@@ -387,7 +389,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		lc := s.liveCfg()
-		writeJSON(w, 200, map[string]any{"browser_title": lc.browserTitle, "brand_text": lc.brandText, "trash_days": lc.trashDays, "version_days": lc.versionDays})
+		writeJSON(w, 200, map[string]any{"browser_title": lc.browserTitle, "brand_text": lc.brandText, "trash_days": lc.trashDays, "version_days": lc.versionDays, "private_quotas": lc.privateQuotas})
 		return
 	case "/api/me":
 		perm, user, logged, _ := s.auth(r)
@@ -1265,6 +1267,26 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	quotaUnlock, quotaErr := s.lockPrivateWrite(user, up)
+	if quotaErr != nil {
+		_ = os.Remove(tmpName)
+		httpErr(w, 500, "private quota check failed")
+		return
+	}
+	defer quotaUnlock()
+	tmpInfo, quotaErr := os.Stat(tmpName)
+	if quotaErr == nil {
+		quotaErr = s.checkPrivateQuota(user, up, tmpInfo.Size())
+	}
+	if quotaErr != nil {
+		_ = os.Remove(tmpName)
+		if strings.Contains(quotaErr.Error(), "quota exceeded") {
+			httpErr(w, 413, quotaErr.Error())
+		} else {
+			httpErr(w, 500, "private quota check failed")
+		}
+		return
+	}
 	// All overwrites keep the old file in .Trash (same hierarchy as delete)
 	// before the new content is moved into place.
 	var backupPath string

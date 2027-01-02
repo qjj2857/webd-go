@@ -509,6 +509,26 @@ func (s *Server) handleVersionRestore(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 500, "cannot read version")
 		return
 	}
+	quotaUnlock, quotaErr := s.lockPrivateWrite(user, p)
+	if quotaErr != nil {
+		_ = os.Remove(tmpName)
+		httpErr(w, 500, "private quota check failed")
+		return
+	}
+	defer quotaUnlock()
+	tmpInfo, quotaErr := os.Stat(tmpName)
+	if quotaErr == nil {
+		quotaErr = s.checkPrivateQuota(user, p, tmpInfo.Size())
+	}
+	if quotaErr != nil {
+		_ = os.Remove(tmpName)
+		if strings.Contains(quotaErr.Error(), "quota exceeded") {
+			httpErr(w, 413, quotaErr.Error())
+		} else {
+			httpErr(w, 500, "private quota check failed")
+		}
+		return
+	}
 	if err = s.archiveVersion(user, in.Path, perm, p.full, p.rel, "web"); err != nil {
 		_ = os.Remove(tmpName)
 		httpErr(w, 500, "cannot protect current file")

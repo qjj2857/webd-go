@@ -7,6 +7,8 @@ Webd.Root "web"
 
 # 私人空间：先限制 SMB/NTFS 对 .webd-private 的访问，勿复用离职人员账号名。
 # Webd.Private true
+# 每用户私人空间上限（字节），0 或不设置为不限额。
+# Webd.PrivateQuota alice 10737418240
 
 # 监听端口/地址，可写多条
 # 修改后需要重启程序生效（GUI 的“重载配置”不会改动它）

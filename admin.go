@@ -61,7 +61,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	for _, g := range live.grants {
 		grants = append(grants, map[string]string{"share": g.Share, "subject": g.Subject, "perms": g.Perms.String()})
 	}
-	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "private": live.private, "trash_days": live.trashDays, "browser_title": live.browserTitle, "brand_text": live.brandText, "config_version": version})
+	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "private": live.private, "trash_days": live.trashDays, "browser_title": live.browserTitle, "brand_text": live.brandText, "private_quotas": live.privateQuotas, "config_version": version})
 }
 func (s *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -95,17 +95,18 @@ type adminConfigGrant struct {
 	Perms   string `json:"perms"`
 }
 type adminConfigInput struct {
-	Version      string              `json:"version"`
-	Users        []adminConfigUser   `json:"users"`
-	Groups       map[string][]string `json:"groups"`
-	Shares       []adminConfigShare  `json:"shares"`
-	Grants       []adminConfigGrant  `json:"grants"`
-	Admins       []string            `json:"admins"`
-	VersionDays  map[string]int      `json:"version_days"`
-	Private      *bool               `json:"private"`
-	TrashDays    *int                `json:"trash_days"`
-	BrowserTitle *string             `json:"browser_title"`
-	BrandText    *string             `json:"brand_text"`
+	Version       string              `json:"version"`
+	Users         []adminConfigUser   `json:"users"`
+	Groups        map[string][]string `json:"groups"`
+	Shares        []adminConfigShare  `json:"shares"`
+	Grants        []adminConfigGrant  `json:"grants"`
+	Admins        []string            `json:"admins"`
+	VersionDays   map[string]int      `json:"version_days"`
+	Private       *bool               `json:"private"`
+	TrashDays     *int                `json:"trash_days"`
+	BrowserTitle  *string             `json:"browser_title"`
+	BrandText     *string             `json:"brand_text"`
+	PrivateQuotas *map[string]int64   `json:"private_quotas"`
 }
 
 func (s *Server) configVersion() (string, error) {
@@ -172,6 +173,10 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.VersionDays == nil {
 		in.VersionDays = cloneIntMap(s.liveCfg().versionDays)
+	}
+	if in.PrivateQuotas == nil {
+		quotas := cloneInt64Map(s.liveCfg().privateQuotas)
+		in.PrivateQuotas = &quotas
 	}
 	if in.Version == "" {
 		httpErr(w, 400, "missing config version")
@@ -339,6 +344,11 @@ func validateAdminInput(in adminConfigInput) error {
 		}
 		seen[a] = true
 	}
+	for user, bytes := range *in.PrivateQuotas {
+		if !users[user] || bytes < 0 || bytes > 1<<50 {
+			return fmt.Errorf("invalid private quota for %s", user)
+		}
+	}
 	if in.TrashDays != nil && (*in.TrashDays < 0 || *in.TrashDays > 3650) {
 		return fmt.Errorf("trash retention out of range")
 	}
@@ -368,6 +378,10 @@ func validateAdminSemantics(c *Config, in adminConfigInput) error {
 }
 func quoteConfig(v string) string { return `"` + v + `"` }
 func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
+	if in.PrivateQuotas == nil {
+		empty := map[string]int64{}
+		in.PrivateQuotas = &empty
+	}
 	passwords := map[string]string{}
 	for _, line := range strings.Split(string(old), "\n") {
 		t := splitLine(strings.TrimSpace(line))
@@ -378,7 +392,7 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 	var lines []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(old), "\r\n", "\n"), "\n") {
 		key := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") || strings.HasPrefix(key, "webd.private ") || strings.HasPrefix(key, "webd.private\\t") || strings.HasPrefix(key, "webd.trashdays ") || strings.HasPrefix(key, "webd.browsertitle ") || strings.HasPrefix(key, "webd.brandtext ") {
+		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") || strings.HasPrefix(key, "webd.private ") || strings.HasPrefix(key, "webd.private\\t") || strings.HasPrefix(key, "webd.trashdays ") || strings.HasPrefix(key, "webd.browsertitle ") || strings.HasPrefix(key, "webd.brandtext ") || strings.HasPrefix(key, "webd.privatequota ") {
 			continue
 		}
 		lines = append(lines, line)
@@ -441,6 +455,16 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 	}
 	if in.BrandText != nil {
 		lines = append(lines, "Webd.BrandText "+quoteConfig(*in.BrandText))
+	}
+	quotaUsers := make([]string, 0, len(*in.PrivateQuotas))
+	for user := range *in.PrivateQuotas {
+		quotaUsers = append(quotaUsers, user)
+	}
+	sort.Strings(quotaUsers)
+	for _, user := range quotaUsers {
+		if (*in.PrivateQuotas)[user] > 0 {
+			lines = append(lines, fmt.Sprintf("Webd.PrivateQuota %s %d", quoteConfig(user), (*in.PrivateQuotas)[user]))
+		}
 	}
 	return []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"), nil
 }
