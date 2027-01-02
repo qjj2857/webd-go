@@ -403,6 +403,16 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 	return sc.Err()
 }
 
+func findDefaultConfig(dir string) (string, bool) {
+	for _, name := range []string{"web-go.conf", "webd.conf"} {
+		p := filepath.Join(dir, name)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
+}
+
 func parseBool(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "1", "true", "on", "yes":
@@ -456,22 +466,26 @@ func loadConfigPath(explicit string) (*Config, error) {
 		return nil, errHelp
 	}
 
-	// Configuration file: explicit -c, otherwise ./web-go.conf (legacy ./webd.conf fallback) or /etc/web-go.conf.
+	// Configuration file: explicit -c, otherwise ./web-go.conf (legacy
+	// ./webd.conf fallback), then the executable's directory, then
+	// /etc/web-go.conf on Unix. The executable-directory lookup keeps
+	// scheduled tasks working even when their working directory is
+	// C:\Windows\System32.
 	if confPath != "" {
 		cfg.Path = confPath
 		if err := loadConfigFile(cfg, confPath); err != nil {
 			return nil, fmt.Errorf("load config: %w", err)
 		}
 	} else {
-		configName := "web-go.conf"
-		if _, err := os.Stat(configName); err != nil {
-			if _, legacyErr := os.Stat("webd.conf"); legacyErr == nil {
-				configName = "webd.conf"
+		if p, ok := findDefaultConfig("."); ok {
+			cfg.Path = p
+		} else if exe, err := os.Executable(); err == nil {
+			if p, ok := findDefaultConfig(filepath.Dir(exe)); ok {
+				cfg.Path = p
 			}
 		}
-		if _, err := os.Stat(configName); err == nil {
-			cfg.Path = configName
-			if err := loadConfigFile(cfg, configName); err != nil {
+		if cfg.Path != "" {
+			if err := loadConfigFile(cfg, cfg.Path); err != nil {
 				return nil, err
 			}
 		} else if runtime.GOOS != "windows" {

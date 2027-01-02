@@ -54,7 +54,7 @@ type boundHTTP struct {
 
 func runServer(cfg *Config, runUI func(*Server, func())) error {
 	initDebug(cfg)
-	dlog("startup: root=%s listen=%v users=%d guest=%s maxSpeed=%d maxConnSpeed=%d", cfg.Root, cfg.Listen, len(cfg.Users), cfg.Guest, cfg.MaxSpeed, cfg.MaxConnSpeed)
+	dlog("startup: config=%s root=%s listen=%v users=%d guest=%s maxSpeed=%d maxConnSpeed=%d", configDiskPath(cfg), cfg.Root, cfg.Listen, len(cfg.Users), cfg.Guest, cfg.MaxSpeed, cfg.MaxConnSpeed)
 	started := time.Now()
 	if err := os.MkdirAll(filepath.Join(cfg.Root, ".Trash"), 0755); err != nil {
 		return err

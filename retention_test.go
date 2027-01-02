@@ -184,3 +184,22 @@ func TestConfigurableHTTPSListenerPort(t *testing.T) {
 		t.Fatal(resp.Status)
 	}
 }
+
+func TestFindDefaultConfigPrefersWebGoAndFallsBackLegacy(t *testing.T) {
+	dir := t.TempDir()
+	if _, ok := findDefaultConfig(dir); ok {
+		t.Fatal("empty dir should not find config")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "webd.conf"), []byte(""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := findDefaultConfig(dir); !ok || filepath.Base(p) != "webd.conf" {
+		t.Fatalf("legacy lookup = %q %v", p, ok)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "web-go.conf"), []byte(""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := findDefaultConfig(dir); !ok || filepath.Base(p) != "web-go.conf" {
+		t.Fatalf("modern lookup = %q %v", p, ok)
+	}
+}
