@@ -712,6 +712,7 @@ function renderToolbar() {
     if (state.cut.length) add('paste',`粘贴 (${state.cut.length})`, SVG.paste, '', pasteCut, '粘贴到当前目录');
   }
   if (sel > 0) {
+    if(sel===1&&hasPerm('r'))add('versions','版本历史','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>','sm',showVersions,'查看版本文件名、时间和来源');
     if (hasPerm('r')) add('download','下载', SVG.download, 'sm', downloadSelected, '下载选中的文件/文件夹（文件夹递归打包为 zip）');
     if (hasPerm('m')) {
       if (sel === 1) add('rename','重命名', SVG.edit, 'sm', renameSelected);
@@ -1125,6 +1126,10 @@ async function deleteSelected() {
   state.selected.clear(); loadList();
 }
 
+async function showVersions(){
+ const names=[...state.selected];if(names.length!==1)return;const name=names[0];const virtual='/'+segsOfPath(state.path).concat(name).join('/');const dlg=el('div','dialog');dlg.appendChild(el('h3','dlg-title','版本历史 · '+name));const body=el('div','dlg-sub','读取中…');dlg.appendChild(body);const actions=el('div','dlg-actions');const close=el('button','btn ghost','关闭');actions.appendChild(close);dlg.appendChild(actions);const ref=openDialog(dlg);close.onclick=ref.close;
+ try{const r=await fetch('/api/versions?path='+encodeURIComponent(virtual),{cache:'no-store'});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'读取版本失败');body.className='admin-rows';body.innerHTML='';for(const v of j.versions||[]){const row=el('div','admin-row');const info=el('div');info.textContent=`${v.name||v.id} · 原修改 ${new Date(v.modified||v.created).toLocaleString()} · 快照 ${new Date(v.created).toLocaleString()} · ${v.source||'web'} · ${v.size} 字节`;row.appendChild(info);if(hasPerm('u')){const restore=el('button','btn ghost sm','恢复');restore.onclick=async()=>{if(!confirm(`恢复 ${v.name||v.id}？当前文件会先备份。`))return;restore.disabled=true;try{await apiPost('/api/version/restore',JSON.stringify({path:virtual,id:v.id}),{'Content-Type':'application/json'});toast('版本已恢复','ok');ref.close();await loadList()}catch(e){toast(e.message||'恢复失败','err')}finally{restore.disabled=false}};row.appendChild(restore)}body.appendChild(row)}if(!j.versions?.length)body.textContent='暂无可用版本';}catch(e){body.className='dlg-err';body.textContent=e.message||'读取版本失败'}
+}
 async function downloadSelected() {
   const entries = state.entries.filter(e => state.selected.has(e.name));
   if (!entries.length) return;
