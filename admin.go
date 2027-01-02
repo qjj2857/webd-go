@@ -61,7 +61,11 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	for _, g := range live.grants {
 		grants = append(grants, map[string]string{"share": g.Share, "subject": g.Subject, "perms": g.Perms.String()})
 	}
-	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "private": live.private, "trash_days": live.trashDays, "browser_title": live.browserTitle, "brand_text": live.brandText, "private_quotas": live.privateQuotas, "private_grants": live.privateGrants, "config_version": version})
+	privateGrants := []adminPrivateGrant{}
+	for _, g := range live.privateGrants {
+		privateGrants = append(privateGrants, adminPrivateGrant{g.Owner, g.Subject, g.Path, g.Perms.String()})
+	}
+	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "private": live.private, "trash_days": live.trashDays, "browser_title": live.browserTitle, "brand_text": live.brandText, "private_quotas": live.privateQuotas, "private_grants": privateGrants, "config_version": version})
 }
 func (s *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -359,7 +363,7 @@ func validateAdminInput(in adminConfigInput) error {
 		seen[a] = true
 	}
 	for _, g := range in.PrivateGrants {
-		if !users[g.Owner] || !users[g.Subject] || g.Owner == g.Subject || g.Path == "" || g.Perms == "" || validPermissionText(g.Perms) != nil {
+		if !users[g.Owner] || !users[g.Subject] || g.Owner == g.Subject || strings.ContainsAny(g.Path, "\"\r\n") || g.Path == "" || g.Perms == "" || validPermissionText(g.Perms) != nil {
 			return fmt.Errorf("invalid private grant")
 		}
 		if _, ok := normalizeVirtualPath("/" + g.Path); !ok || strings.HasPrefix(g.Path, "/") || strings.HasPrefix(g.Path, ".") || strings.Contains(g.Path, "//") || hiddenPath(g.Path) {
@@ -378,10 +382,10 @@ func validateAdminInput(in adminConfigInput) error {
 	if in.TrashDays != nil && (*in.TrashDays < 0 || *in.TrashDays > 3650) {
 		return fmt.Errorf("trash retention out of range")
 	}
-	if in.BrowserTitle != nil && (len(*in.BrowserTitle) > 200 || strings.ContainsAny(*in.BrowserTitle, "\\r\\n")) {
+	if in.BrowserTitle != nil && (len(*in.BrowserTitle) > 200 || strings.ContainsAny(*in.BrowserTitle, "\"\r\n\x00")) {
 		return fmt.Errorf("invalid browser title")
 	}
-	if in.BrandText != nil && (len(*in.BrandText) > 200 || strings.ContainsAny(*in.BrandText, "\\r\\n")) {
+	if in.BrandText != nil && (len(*in.BrandText) > 200 || strings.ContainsAny(*in.BrandText, "\"\r\n\x00")) {
 		return fmt.Errorf("invalid brand text")
 	}
 	if len(in.Admins) == 0 {
@@ -417,9 +421,11 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 	}
 	var lines []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(old), "\r\n", "\n"), "\n") {
-		key := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") || strings.HasPrefix(key, "webd.private ") || strings.HasPrefix(key, "webd.private\\t") || strings.HasPrefix(key, "webd.trashdays ") || strings.HasPrefix(key, "webd.browsertitle ") || strings.HasPrefix(key, "webd.brandtext ") || strings.HasPrefix(key, "webd.privatequota ") || strings.HasPrefix(key, "webd.privategrant ") {
-			continue
+		if fields := strings.Fields(line); len(fields) > 0 {
+			switch strings.ToLower(fields[0]) {
+			case "webd.user", "webd.group", "webd.share", "webd.grant", "webd.admin", "webd.versiondays", "webd.private", "webd.trashdays", "webd.browsertitle", "webd.brandtext", "webd.privatequota", "webd.privategrant":
+				continue
+			}
 		}
 		lines = append(lines, line)
 	}

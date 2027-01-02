@@ -480,7 +480,7 @@ func (f *davUploadFile) Close() error {
 			_ = os.Remove(f.temp)
 			return os.ErrPermission
 		}
-		backup, _, err = f.fs.server.moveToTrash(f.full, f.rel)
+		backup, _, err = f.fs.server.moveToTrash(f.full, f.rel, f.fs.user, f.virtual)
 		if err != nil {
 			_ = os.Remove(f.temp)
 			return err
@@ -508,7 +508,7 @@ func (fs secureDAVFS) RemoveAll(ctx context.Context, name string) error {
 	if _, err := os.Lstat(full); err != nil {
 		return err
 	}
-	_, trash, err := fs.server.moveToTrash(full, rel)
+	_, trash, err := fs.server.moveToTrash(full, rel, fs.user, name)
 	if err != nil {
 		return err
 	}

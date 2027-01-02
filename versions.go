@@ -361,7 +361,8 @@ func (s *Server) handleVersions(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"versions": items})
+	_, _, days, _ := s.versionInfo(user, virtual, perm)
+	writeJSON(w, 200, map[string]any{"versions": items, "version_days": days})
 }
 func (s *Server) pruneVersions() {
 	base := filepath.Join(s.root, ".webd-versions")
@@ -536,7 +537,7 @@ func (s *Server) handleVersionRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	var trash string
 	if _, err = os.Lstat(p.full); err == nil {
-		trash, _, err = s.moveToTrash(p.full, p.rel)
+		trash, _, err = s.moveToTrash(p.full, p.rel, user, p.virtual)
 		if err != nil {
 			_ = os.Remove(tmpName)
 			httpErr(w, 500, "cannot back up current file")

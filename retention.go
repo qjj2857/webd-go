@@ -2,9 +2,7 @@ package main
 
 import (
 	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
+
 	"time"
 )
 
@@ -20,31 +18,30 @@ func (s *Server) pruneTrash() int {
 	if !enabled {
 		return 0
 	}
-	base := filepath.Join(s.root, ".Trash")
+	s.trashMu.Lock()
+	defer s.trashMu.Unlock()
 	removed := 0
-	_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	_ = s.walkTrash(func(full, rel string, st os.FileInfo, deleted time.Time) bool {
+		if deleted.After(cutoff) {
+			return true
 		}
-		if d.IsDir() {
-			return nil
+		meta, err := s.trashMeta(rel, false)
+		// Only recursively remove directories recorded by this build; legacy directory names are ambiguous.
+		if st.IsDir() {
+			if err != nil {
+				return true
+			}
+			if m, e := os.Lstat(meta); e != nil || !m.Mode().IsRegular() {
+				return true
+			}
 		}
-		name := d.Name()
-		if len(name) < 4 || name[0] != '.' {
-			return nil
-		}
-		stamp, _, ok := strings.Cut(name[1:], ".")
-		if !ok {
-			return nil
-		}
-		unix, e := strconv.ParseInt(stamp, 10, 64)
-		if e != nil || time.Unix(unix, 0).After(cutoff) {
-			return nil
-		}
-		if os.Remove(p) == nil {
+		if os.RemoveAll(full) == nil {
 			removed++
+			if err == nil {
+				_ = os.Remove(meta)
+			}
 		}
-		return nil
+		return true
 	})
 	return removed
 }

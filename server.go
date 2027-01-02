@@ -148,6 +148,7 @@ type Server struct {
 	live             atomic.Pointer[liveConfig]
 	confMu           sync.Mutex // serializes config file read/rewrite (reload vs save bans)
 	adminConfigMu    sync.Mutex // serializes admin config save + reload transactions
+	trashMu          sync.Mutex
 	versionMu        sync.Mutex
 	privateQuotaMu   sync.Mutex
 	privateUserLocks sync.Map
@@ -389,7 +390,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		lc := s.liveCfg()
-		writeJSON(w, 200, map[string]any{"browser_title": lc.browserTitle, "brand_text": lc.brandText, "trash_days": lc.trashDays, "version_days": lc.versionDays, "private_quotas": lc.privateQuotas})
+		writeJSON(w, 200, map[string]any{"browser_title": lc.browserTitle, "brand_text": lc.brandText, "trash_days": lc.trashDays})
 		return
 	case "/api/me":
 		perm, user, logged, _ := s.auth(r)
@@ -428,6 +429,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/admin/audit":
 		s.handleAdminAudit(w, r)
+		return
+	case "/api/trash":
+		s.handleTrash(w, r)
 		return
 	case "/api/versions":
 		s.handleVersions(w, r)
@@ -1133,13 +1137,15 @@ func raOffOffset(r *http.Request) int64 {
 
 // moveToTrash moves full (share-relative rel) into .Trash keeping its parent
 // directory hierarchy, and returns the trash path plus its /-relative name.
-func (s *Server) moveToTrash(full, rel string) (string, string, error) {
+func (s *Server) moveToTrash(full, rel, user, virtual string) (string, string, error) {
+	s.trashMu.Lock()
+	defer s.trashMu.Unlock()
 	parentRel := path.Dir(rel)
 	if parentRel == "." {
 		parentRel = ""
 	}
-	trashDir := filepath.Join(s.root, ".Trash", filepath.FromSlash(parentRel))
-	if err := os.MkdirAll(trashDir, 0755); err != nil {
+	trashDir, err := s.trashParent(parentRel, true)
+	if err != nil {
 		return "", "", err
 	}
 	base := path.Base(rel)
@@ -1149,7 +1155,12 @@ func (s *Server) moveToTrash(full, rel string) (string, string, error) {
 		dest := filepath.Join(trashDir, destBase)
 		_, err := os.Lstat(dest)
 		if os.IsNotExist(err) {
+			meta, err := s.saveTrashRecord(path.Join(parentRel, destBase), user, virtual)
+			if err != nil {
+				return "", "", err
+			}
 			if err := os.Rename(full, dest); err != nil {
+				_ = os.Remove(meta)
 				return "", "", err
 			}
 			return dest, path.Join("/.Trash", parentRel, destBase), nil
@@ -1330,7 +1341,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			internalErr(w, "archive file version "+rel, berr)
 			return
 		}
-		dest, trashRel, berr := s.moveToTrash(full, rel)
+		dest, trashRel, berr := s.moveToTrash(full, rel, user, up.virtual)
 		if berr != nil {
 			os.Remove(tmpName)
 			internalErr(w, "backup overwritten file "+rel, berr)
@@ -1730,7 +1741,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Move to .Trash/<original directory>/.<timestamp>.<name>, keeping hierarchy.
-		_, trashRel, err := s.moveToTrash(full, rel)
+		_, trashRel, err := s.moveToTrash(full, rel, user, up.virtual)
 		if err != nil {
 			internalErr(w, "trash "+rel, err)
 			return

@@ -61,31 +61,13 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 		}
 	}()
 	srv := newServer(cfg)
-	srv.pruneTrash()
-	srv.pruneVersions()
-	srv.search.start()
-	go srv.stats.run()
 	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				srv.pruneVersions()
-				srv.pruneTrash()
-			}
-		}
-	}()
 	var listeners []boundHTTP
 	var manager *certManager
 	var err error
 	if cfg.WebDAV {
 		manager, err = newCertManager(cfg)
 		if err != nil {
-			srv.search.stop()
 			return fmt.Errorf("WebDAV TLS: %w", err)
 		}
 		if manager != nil {
@@ -122,9 +104,25 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 		for _, b := range listeners {
 			_ = b.listener.Close()
 		}
-		srv.search.stop()
 		return err
 	}
+	srv.search.start()
+	go srv.stats.run()
+	go func() {
+		srv.pruneTrash()
+		srv.pruneVersions()
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				srv.pruneVersions()
+				srv.pruneTrash()
+			}
+		}
+	}()
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
