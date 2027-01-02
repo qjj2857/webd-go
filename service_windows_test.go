@@ -3,21 +3,74 @@
 package main
 
 import (
-	"strings"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
-func TestParseSCMConfigArgs(t *testing.T) {
-	for _, tc := range []struct {
-		args []string
-		want string
-		bad  bool
-	}{{[]string{"WebdGo", "-service-run", "-c", `C:\web\web-go.conf`}, `C:\web\web-go.conf`, false}, {[]string{"WebdGo", "-service-run"}, "", false}, {[]string{"Other", "-c", "x"}, "", true}, {[]string{"WebdGo", "-service-run", "-c"}, "", true}, {[]string{"WebdGo", "-service-run", "-x"}, "", true}, {[]string{"WebdGo", "-service-run", "-c", "a", "-c", "b"}, "", true}} {
-		got, e := parseSCMConfigArgs(tc.args)
-		if (e != nil) != tc.bad || got != tc.want {
-			t.Errorf("%q => %q, %v", tc.args, got, e)
+func TestServiceImageArgs(t *testing.T) {
+	exe := `C:\Program Files\webd-go.exe`
+	cfg := `D:\共享 配置\web-go.conf`
+	argv, err := windows.DecomposeCommandLine(serviceImagePath(exe, serviceArgs(cfg)))
+	if err != nil || len(argv) != 4 || argv[0] != exe || argv[1] != "-service-run" {
+		t.Fatal(argv, err)
+	}
+	if got, err := parseServiceConfig(argv[2:]); err != nil || got != cfg {
+		t.Fatal(got, err)
+	}
+	for _, bad := range [][]string{nil, {"-c"}, {"-c", "relative"}, {"-x", cfg}, {"-c", cfg, "-c", cfg}} {
+		if _, err := parseServiceConfig(bad); err == nil {
+			t.Fatal(bad)
 		}
 	}
+}
+func TestServiceLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "服务 配置.conf")
+	h := webdService{config: cfg}
+	args := []string{windowsServiceName}
+	if _, code := h.Execute([]string{windowsServiceName, "-c", "other"}, nil, nil); code != 87 {
+		t.Fatal(code)
+	}
+	if err := os.WriteFile(cfg, []byte("Webd.Root \""+filepath.ToSlash(dir)+"\"\nWebd.Listen 127.0.0.1:0\nWebd.Protocol http\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	changes := make(chan svc.ChangeRequest, 1)
+	states := make(chan svc.Status, 8)
+	exit := make(chan uint32, 1)
+	go func() { _, code := h.Execute(args, changes, states); exit <- code }()
+	defer close(changes)
+	expect := func(want svc.State) {
+		t.Helper()
+		select {
+		case st := <-states:
+			if st.State != want {
+				t.Fatal(st)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing status", want)
+		}
+	}
+	expect(svc.StartPending)
+	expect(svc.Running)
+	changes <- svc.ChangeRequest{Cmd: svc.Stop}
+	expect(svc.StopPending)
+	select {
+	case code := <-exit:
+		if code != 0 {
+			t.Fatal(code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown timeout")
+	}
+	h.config = filepath.Join(dir, "missing.conf")
+	if _, code := h.Execute(args, nil, states); code == 0 {
+		t.Fatal("missing configuration accepted")
+	}
+	expect(svc.StartPending)
 }
 
 func TestParseServiceArgs(t *testing.T) {
@@ -31,12 +84,5 @@ func TestParseServiceArgs(t *testing.T) {
 		if known != tc.known || got.action != tc.action || got.config != tc.config || (err != nil) != tc.bad {
 			t.Errorf("%v -> %#v %v %v", tc.args, got, known, err)
 		}
-	}
-	path, err := serviceImagePath(`C:\Program Files\webd\web-go.conf`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(path, `-service-run -c "C:\Program Files\webd\web-go.conf"`) {
-		t.Fatalf("image path %q", path)
 	}
 }

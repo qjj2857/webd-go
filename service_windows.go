@@ -41,27 +41,13 @@ func parseServiceArgs(a []string) (serviceCommand, bool, error) {
 	}
 	return c, true, nil
 }
-func serviceImagePath(config string) (string, error) {
-	exe, e := os.Executable()
-	if e != nil {
-		return "", e
+func serviceArgs(config string) []string { return []string{"-service-run", "-c", config} }
+func serviceImagePath(exe string, args []string) string {
+	parts := []string{syscall.EscapeArg(exe)}
+	for _, arg := range args {
+		parts = append(parts, syscall.EscapeArg(arg))
 	}
-	exe, e = filepath.Abs(exe)
-	if e != nil {
-		return "", e
-	}
-	parts := []string{exe, "-service-run"}
-	if config != "" {
-		c, e := filepath.Abs(config)
-		if e != nil {
-			return "", e
-		}
-		parts = append(parts, "-c", c)
-	}
-	for i := range parts {
-		parts[i] = syscall.EscapeArg(parts[i])
-	}
-	return strings.Join(parts, " "), nil
+	return strings.Join(parts, " ")
 }
 func updateExistingService(s *mgr.Service, c mgr.Config) error {
 	name, e := windows.UTF16PtrFromString(c.DisplayName)
@@ -89,6 +75,9 @@ func runServiceCommand(c serviceCommand) error {
 	}
 	defer m.Disconnect()
 	s, e := m.OpenService(windowsServiceName)
+	if e == nil {
+		defer s.Close()
+	}
 	if c.action == "service-install" {
 		if c.config == "" {
 			return errors.New("service-install requires -c with a config file")
@@ -97,23 +86,27 @@ func runServiceCommand(c serviceCommand) error {
 		if er != nil {
 			return er
 		}
-		if _, er = os.Stat(abs); er != nil {
-			return er
-		}
-		c.config = abs
-		image, er := serviceImagePath(c.config)
+		info, er := os.Stat(abs)
 		if er != nil {
 			return er
 		}
-		cfg := mgr.Config{DisplayName: "webd-go 文件服务", Description: "webd-go 网页与 WebDAV 文件服务", StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal, BinaryPathName: image, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS}
+		if !info.Mode().IsRegular() {
+			return errors.New("service configuration must be a regular file")
+		}
+		exe, er := os.Executable()
+		if er != nil {
+			return er
+		}
+		args := serviceArgs(abs)
+		cfg := mgr.Config{DisplayName: "webd-go 文件服务", Description: "webd-go 网页与 WebDAV 文件服务", StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS}
 		if e == nil {
-			defer s.Close()
+			cfg.BinaryPathName = serviceImagePath(exe, args)
 			return updateExistingService(s, cfg)
 		}
 		if !errors.Is(e, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 			return e
 		}
-		s, e = m.CreateService(windowsServiceName, image, cfg)
+		s, e = m.CreateService(windowsServiceName, exe, cfg, args...)
 		if e != nil {
 			return e
 		}
@@ -122,7 +115,6 @@ func runServiceCommand(c serviceCommand) error {
 	if e != nil {
 		return e
 	}
-	defer s.Close()
 	switch c.action {
 	case "service-uninstall":
 		if e = stopService(s, 30*time.Second); e != nil {
@@ -149,33 +141,14 @@ func runServiceCommand(c serviceCommand) error {
 	return errors.New("unknown service command")
 }
 
-type webdService struct{}
+type webdService struct{ config string }
 
-func parseSCMConfigArgs(a []string) (string, error) {
-	if len(a) == 0 {
-		return "", errors.New("missing SCM service name")
+// ImagePath arguments belong to the process, not to StartService.
+func parseServiceConfig(a []string) (string, error) {
+	if len(a) != 2 || a[0] != "-c" || !filepath.IsAbs(a[1]) {
+		return "", errors.New("-service-run requires -c and an absolute configuration path")
 	}
-	if a[0] != windowsServiceName {
-		return "", fmt.Errorf("unexpected SCM service %q", a[0])
-	}
-	cfg := ""
-	for i := 1; i < len(a); i++ {
-		switch a[i] {
-		case "-service-run":
-			if i != 1 {
-				return "", errors.New("unexpected service mode argument")
-			}
-		case "-c":
-			if cfg != "" || i+1 >= len(a) || a[i+1] == "" {
-				return "", errors.New("service -c requires one config path")
-			}
-			cfg = a[i+1]
-			i++
-		default:
-			return "", fmt.Errorf("unexpected SCM argument %q", a[i])
-		}
-	}
-	return cfg, nil
+	return a[1], nil
 }
 func stopService(s *mgr.Service, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
@@ -208,6 +181,9 @@ func waitServiceState(s *mgr.Service, want svc.State, timeout time.Duration) err
 		if e != nil {
 			return e
 		}
+		if st.State == svc.Stopped && want == svc.Running {
+			return fmt.Errorf("service startup failed (Windows code %d)", st.Win32ExitCode)
+		}
 		if st.State == want {
 			return nil
 		}
@@ -215,61 +191,44 @@ func waitServiceState(s *mgr.Service, want svc.State, timeout time.Duration) err
 	}
 	return fmt.Errorf("service did not reach %v within %s", want, timeout)
 }
-func (webdService) Execute(a []string, r <-chan svc.ChangeRequest, out chan<- svc.Status) (bool, uint32) {
-	stop := make(chan struct{})
-	cfg, parseErr := parseSCMConfigArgs(a)
-	if parseErr != nil {
-		out <- svc.Status{State: svc.Stopped, Win32ExitCode: 87}
+func (h webdService) Execute(a []string, r <-chan svc.ChangeRequest, out chan<- svc.Status) (bool, uint32) {
+	// SCM supplies the service name followed by optional transient arguments.
+	if len(a) != 1 || !strings.EqualFold(a[0], windowsServiceName) || h.config == "" {
 		return false, 87
 	}
-	out <- svc.Status{State: svc.StartPending, WaitHint: 30000, CheckPoint: 1}
+	stop := make(chan struct{})
 	done := make(chan error, 1)
-	ready := make(chan error, 1)
-	go func() { err := runServiceServer(cfg, stop, ready); done <- err }()
-	select {
-	case err := <-ready:
-		if err != nil {
-			out <- svc.Status{State: svc.Stopped}
-			return false, 1
-		}
-	case err := <-done:
-		out <- svc.Status{State: svc.Stopped}
-		if err != nil {
-			return false, 1
-		}
-		return false, 0
-	}
-	out <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	ready := make(chan struct{}, 1)
+	status := svc.Status{State: svc.StartPending, WaitHint: 30000, CheckPoint: 1}
+	out <- status
+	go func() { done <- runServiceServer(h.config, stop, ready) }()
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
 	for {
 		select {
-		case req := <-r:
+		case <-ready:
+			status = svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+			out <- status
+		case <-tick.C:
+			if status.State != svc.Running {
+				status.CheckPoint++
+				out <- status
+			}
+		case req, ok := <-r:
+			if !ok {
+				r = nil
+			}
 			if req.Cmd == svc.Interrogate {
-				out <- req.CurrentStatus
-			} else if req.Cmd == svc.Stop || req.Cmd == svc.Shutdown {
-				out <- svc.Status{State: svc.StopPending, WaitHint: 30000, CheckPoint: 1}
+				out <- status
+				continue
+			}
+			if (!ok || req.Cmd == svc.Stop || req.Cmd == svc.Shutdown) && status.State != svc.StopPending {
+				ready = nil
+				status = svc.Status{State: svc.StopPending, WaitHint: 30000, CheckPoint: 1}
+				out <- status
 				close(stop)
-				ticker := time.NewTicker(5 * time.Second)
-				checkpoint := uint32(1)
-				var err error
-				waiting := true
-				for waiting {
-					select {
-					case err = <-done:
-						waiting = false
-					case <-ticker.C:
-						checkpoint++
-						out <- svc.Status{State: svc.StopPending, WaitHint: 30000, CheckPoint: checkpoint}
-					}
-				}
-				ticker.Stop()
-				out <- svc.Status{State: svc.Stopped}
-				if err != nil {
-					return false, 1
-				}
-				return false, 0
 			}
 		case err := <-done:
-			out <- svc.Status{State: svc.Stopped}
 			if err != nil {
 				return false, 1
 			}
@@ -278,14 +237,16 @@ func (webdService) Execute(a []string, r <-chan svc.ChangeRequest, out chan<- sv
 	}
 }
 func runServiceEntrypoint(a []string) error {
-	os.Args = append([]string{os.Args[0]}, a...)
-	return svc.Run(windowsServiceName, webdService{})
+	path, err := parseServiceConfig(a)
+	if err != nil {
+		return err
+	}
+	return svc.Run(windowsServiceName, webdService{config: path})
 }
-func runServiceServer(path string, stopping <-chan struct{}, ready chan<- error) error {
+func runServiceServer(path string, stopping <-chan struct{}, ready chan<- struct{}) error {
 	cfg, e := loadConfigPath(path)
 	if e != nil {
-		ready <- e
 		return e
 	}
-	return runServer(cfg, func(_ *Server, stop func()) { ready <- nil; <-stopping; stop() })
+	return runServer(cfg, func(_ *Server, stop func()) { ready <- struct{}{}; <-stopping; stop() })
 }
