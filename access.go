@@ -152,6 +152,18 @@ func (s *Server) realWithinShare(shareRootRel, full string) bool {
 	return rr == rroot || strings.HasPrefix(rr, rroot+"/")
 }
 
+func (l *liveConfig) isAdmin(user string) bool {
+	if l == nil {
+		return false
+	}
+	for _, admin := range l.admins {
+		if admin == user {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) resolveUserPathInfo(user, virtual string, base Perm) (p userPath, code int) {
 	live := s.live.Load()
 	if live != nil && live.privateRoute(virtual) != "" {
@@ -163,12 +175,23 @@ func (s *Server) resolveUserPathInfo(user, virtual string, base Perm) (p userPat
 		p = userPath{rel: rel, full: full, virtual: rel, shareRel: rel, perms: base}
 		return p, code
 	}
-	if _, valid := normalizeVirtualPath(virtual); !valid {
+	clean, valid := normalizeVirtualPath(virtual)
+	if !valid {
 		return userPath{}, 400
 	}
 	shareID, rest, rootRel, physical, sharePerm, ok := s.resolveShareInfo(user, virtual)
 	if !ok {
-		return userPath{}, 404
+		// Administrators retain access to the physical root directory even
+		// when virtual shares are configured, so files already stored at the
+		// root remain visible and editable from the web interface.
+		if !live.isAdmin(user) {
+			return userPath{}, 404
+		}
+		rel, full, code := s.resolve(virtual, base)
+		if code != 0 {
+			return userPath{}, code
+		}
+		return userPath{rel: rel, full: full, virtual: clean, shareRel: rel, perms: base}, 0
 	}
 	perms := base & sharePerm
 	if perms == 0 {
@@ -181,7 +204,6 @@ func (s *Server) resolveUserPathInfo(user, virtual string, base Perm) (p userPat
 	if !s.realWithinShare(rootRel, full) {
 		return userPath{}, 404
 	}
-	clean, _ := normalizeVirtualPath(virtual)
 	p = userPath{
 		rel:       rel,
 		full:      full,
@@ -205,6 +227,9 @@ func (s *Server) effectivePerm(user string, base Perm) Perm {
 		return base
 	}
 	if live.private && live.knownUser(user) {
+		return base
+	}
+	if live.isAdmin(user) {
 		return base
 	}
 	var all Perm

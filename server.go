@@ -853,7 +853,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"path": "/" + clean + "/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": entries})
 		return
 	}
-	if len(liveShares) > 0 {
+	if len(liveShares) > 0 && !live.isAdmin(user) {
 		cleanQp, valid := normalizeVirtualPath(qp)
 		if !valid {
 			httpPathErr(w, 400)
@@ -903,11 +903,29 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditPrivateRead(user, "web", up, clientIP(r))
 	entries := make([]listEntry, 0, len(des))
+	virtualNames := map[string]bool{}
 	if up.virtual == "" {
-		entries = append(entries, live.privateEntries(user, false)...)
+		for _, e := range live.privateEntries(user, false) {
+			entries = append(entries, e)
+			virtualNames[e.Name] = true
+		}
+		for id := range liveShares {
+			if live.privateRoute(id) != "" {
+				continue
+			}
+			p, ok := s.sharePermission(user, id)
+			if !ok || !p.Has(PermL) || !perm.Has(PermL) {
+				continue
+			}
+			entries = append(entries, listEntry{Name: id, Dir: true})
+			virtualNames[id] = true
+		}
 	}
 	for _, de := range des {
 		name := de.Name()
+		if virtualNames[name] {
+			continue
+		}
 		if strings.HasPrefix(up.shareID, "private:") {
 			owner := strings.TrimPrefix(up.shareID, "private:")
 			if !live.privateVisible(user, owner, up.shareRel, name) {
