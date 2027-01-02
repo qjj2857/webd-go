@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const alertMaxBytes int64 = 4 << 20
+
 type alertRecord struct {
 	ID             string    `json:"id"`
 	Time           time.Time `json:"time"`
@@ -48,6 +50,10 @@ func (s *Server) recordAlert(kind, ip, message string, until time.Time) {
 	p := s.alertPath()
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		dlog("alert mkdir: %v", err)
+		return
+	}
+	if st, e := os.Stat(p); e == nil && st.Size() >= alertMaxBytes {
+		dlog("alert log reached %d byte limit; new alert not persisted", alertMaxBytes)
 		return
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)

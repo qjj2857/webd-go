@@ -72,6 +72,21 @@ func TestBanCreatesAdminAlertAndAcknowledges(t *testing.T) {
 		t.Fatal("unauthorized alert read")
 	}
 }
+func TestAlertLogLimit(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	s := newServer(&Config{Root: t.TempDir()})
+	if err := os.MkdirAll(filepath.Dir(s.alertPath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.alertPath(), make([]byte, alertMaxBytes), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.recordAlert("test", "192.0.2.1", "bounded", time.Now())
+	st, err := os.Stat(s.alertPath())
+	if err != nil || st.Size() != alertMaxBytes {
+		t.Fatalf("alert log size %v %v", st, err)
+	}
+}
 func TestBasicAuthBanAlert(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	s := newServer(&Config{Root: t.TempDir()})

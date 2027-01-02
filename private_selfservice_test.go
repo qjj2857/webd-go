@@ -49,6 +49,9 @@ func TestPrivateShareSelfService(t *testing.T) {
 	if len(s.liveCfg().privateGrants) != 1 || s.liveCfg().privateGrants[0].Owner != "alice" {
 		t.Fatal("grant not applied")
 	}
+	if code, _ := call("POST", "alice", payload); code != 409 {
+		t.Fatalf("duplicate grant status %d", code)
+	}
 	if code, b := call("GET", "alice", ""); code != 200 || !strings.Contains(string(b), `"perms":"rlu"`) {
 		t.Fatalf("list own: %d %s", code, b)
 	}

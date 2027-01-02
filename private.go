@@ -296,15 +296,7 @@ func (s *Server) handlePrivateShares(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 409, "private spaces are disabled")
 		return
 	}
-	s.confMu.Lock()
-	old, err := os.ReadFile(s.cfg.Path)
-	if err != nil {
-		s.confMu.Unlock()
-		httpErr(w, 500, "cannot read configuration")
-		return
-	}
-	version := sha256.Sum256(old)
-	inConfig := adminConfigInput{Version: hex.EncodeToString(version[:]), Private: ptrBool(s.liveCfg().private), TrashDays: ptrInt(s.liveCfg().trashDays), BrowserTitle: ptrString(s.liveCfg().browserTitle), BrandText: ptrString(s.liveCfg().brandText), VersionDays: cloneIntMap(s.liveCfg().versionDays), PrivateQuotas: ptrQuotas(cloneInt64Map(s.liveCfg().privateQuotas))}
+	inConfig := adminConfigInput{Private: ptrBool(s.liveCfg().private), TrashDays: ptrInt(s.liveCfg().trashDays), BrowserTitle: ptrString(s.liveCfg().browserTitle), BrandText: ptrString(s.liveCfg().brandText), VersionDays: cloneIntMap(s.liveCfg().versionDays), PrivateQuotas: ptrQuotas(cloneInt64Map(s.liveCfg().privateQuotas))}
 	for _, u := range s.liveCfg().users {
 		inConfig.Users = append(inConfig.Users, adminConfigUser{Name: u.Name, Perms: u.Perms.String()})
 	}
@@ -341,6 +333,15 @@ func (s *Server) handlePrivateShares(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, err.Error())
 		return
 	}
+	s.confMu.Lock()
+	old, err := os.ReadFile(s.cfg.Path)
+	if err != nil {
+		s.confMu.Unlock()
+		httpErr(w, 500, "cannot read configuration")
+		return
+	}
+	version := sha256.Sum256(old)
+	inConfig.Version = hex.EncodeToString(version[:])
 	candidate, err := rewriteAdminConfig(old, inConfig)
 	if err == nil {
 		err = atomicConfigReplace(s.cfg.Path, candidate)
