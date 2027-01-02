@@ -291,11 +291,10 @@ func newCertManager(cfg *Config) (*certManager, error) {
 	if rel, err := filepath.Rel(root, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, errors.New("ACME configuration directory must be outside shared root")
 	}
-	suffix := ".acme"
-	if cfg.ACMEStaging {
-		suffix += "-staging"
+	m.file, err = acmeStatePath(cfg)
+	if err != nil {
+		return nil, err
 	}
-	m.file = filepath.Join(dir, filepath.Base(cfg.Path)+suffix)
 	if err = m.load(); err != nil {
 		return nil, err
 	}

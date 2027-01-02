@@ -311,6 +311,7 @@ var (
 	guiHand                      uintptr
 	guiDpi                       = 1.0
 	guiVals                      [3]string
+	guiTLSVals                   [3]string
 	guiHover                     int
 	guiDown                      int
 	guiCopied                    = -1
@@ -344,12 +345,13 @@ type guiLayout struct {
 	icon                                           rect
 	title, subGreen, subMuted                      rect
 	dotHalo, dotCore                               rect
-	card1, card2, card3                            rect
-	sec1, sec2, sec3, total3                       rect
+	card1, cardTLS, card2, card3                   rect
+	sec1, secTLS, sec2, sec3, total3               rect
 	chart                                          rect
 	rows, pills                                    []rect
 	connRows                                       []rect
 	labels, values                                 [3]rect
+	tlsLabels, tlsValues                           [3]rect
 	btnOpen, btnFolder, btnReload, btnTLS, btnExit rect
 }
 
@@ -668,7 +670,17 @@ func guiBuildLayout() {
 		L.pills = append(L.pills, sr(44+cardW-32-8-58, y+6, 58, 22))
 	}
 
-	card2Top := card1Top + card1H + 10
+	cardTLSTop := card1Top + card1H + 10
+	cardTLSH := 14 + 20 + 6 + 3*20 + 10
+	L.cardTLS = sr(28, cardTLSTop, cardW, cardTLSH)
+	L.secTLS = sr(44, cardTLSTop+14, 400, 20)
+	for i := 0; i < 3; i++ {
+		y := cardTLSTop + 14 + 20 + 6 + i*20
+		L.tlsLabels[i] = sr(44, y, 76, 20)
+		L.tlsValues[i] = sr(124, y, 464, 20)
+	}
+
+	card2Top := cardTLSTop + cardTLSH + 10
 	card2H := 14 + 20 + 6 + 3*20 + 10
 	L.card2 = sr(28, card2Top, cardW, card2H)
 	L.sec2 = sr(44, card2Top+14, 400, 20)
@@ -984,6 +996,22 @@ func guiPaint(hwnd uintptr) {
 		}
 		guiRoundFill(mem, p, s(7), bg, 0)
 		guiText(mem, lbl, p, fontPill, fg, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+	}
+
+	// TLS / WebDAV status card
+	guiRoundFill(mem, L.cardTLS, s(14), colCard, colBorder)
+	guiText(mem, "HTTPS 证书与 WebDAV", L.secTLS, fontSec, colLabel, dtSingleLine|dtVCenter|dtNoPrefix)
+	tlsLabels := [3]string{"证书", "覆盖域名", "WebDAV"}
+	for i := 0; i < 3; i++ {
+		guiText(mem, tlsLabels[i], L.tlsLabels[i], fontBody, colLabel, dtSingleLine|dtVCenter|dtNoPrefix)
+		color := colText
+		if i == 0 && strings.Contains(guiTLSVals[i], "不受信任") {
+			color = colRed
+		}
+		if i == 2 && strings.HasPrefix(guiTLSVals[i], "未启用") {
+			color = colMuted
+		}
+		guiText(mem, guiTLSVals[i], L.tlsValues[i], fontBody, color, dtSingleLine|dtVCenter|dtEndEllipsis|dtNoPrefix)
 	}
 
 	// info card
@@ -1379,6 +1407,7 @@ func runWindowsGUI(cfg *Config, s *Server, urls []string, stop func()) {
 		"总速度 " + guiSpeedText(cfg.MaxSpeed) + "  ·  单连接 " + guiSpeedText(cfg.MaxConnSpeed),
 		"不限速",
 	}
+	guiTLSVals = tlsStatusLines(cfg)
 
 	fontTitle = guiMakeFont(21, 600)
 	fontSub = guiMakeFont(13, 400)
@@ -1419,7 +1448,14 @@ func runWindowsGUI(cfg *Config, s *Server, urls []string, stop func()) {
 	owl, oht := wr.R-wr.L, wr.B-wr.T
 	var wa rect
 	procSysParams.Call(0x0030, 0, uintptr(unsafe.Pointer(&wa)), 0) // SPI_GETWORKAREA
-	x, y := wa.L+(wa.R-wa.L-owl)/2, wa.T+(wa.B-wa.T-oht)/2
+	workW, workH := wa.R-wa.L, wa.B-wa.T
+	if workW > 0 && owl > workW {
+		owl = workW
+	}
+	if workH > 0 && oht > workH {
+		oht = workH
+	}
+	x, y := wa.L+(workW-owl)/2, wa.T+(workH-oht)/2
 	hwnd, _, _ := procCreateWin.Call(0,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(utf16("webd-go"))),

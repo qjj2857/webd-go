@@ -64,6 +64,7 @@ const (
 	idTLSAccessSecret     = 4016
 	idTLSCredentialStatus = 4017
 	idTLSDAVListen        = 4018
+	idTLSExport           = 4019
 )
 
 const (
@@ -267,7 +268,7 @@ func tlsPaint(hwnd uintptr) {
 		guiText(hdc, tlsStatusText, sr(tlsFieldX, 591, tlsFieldW, 13), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtEndEllipsis|dtNoPrefix)
 	}
 
-	guiText(hdc, "保存后需重启服务，协议、监听地址和证书变更才会生效", sr(28, 614, 540, 32), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
+	guiText(hdc, "保存后需重启生效", sr(28, 614, 360, 32), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
 
 	procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 }
@@ -305,6 +306,10 @@ func tlsDrawButton(dis *drawItemStructTLS) {
 		guiFill(dis.HDC, r, colCard)
 		guiRoundFill(dis.HDC, r, s(8), colRow, colBorder)
 		guiText(dis.HDC, "选择", r, tlsFontLabel, colAccentD, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+	case idTLSExport:
+		guiFill(dis.HDC, r, colBg)
+		guiRoundFill(dis.HDC, r, s(10), colCard, colBorder)
+		guiText(dis.HDC, "导出证书/私钥", r, tlsFontBtn, colAccentD, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
 	}
 }
 
@@ -351,6 +356,16 @@ func tlsGuiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			}
 			procMessageBox.Call(hwnd, uintptr(unsafe.Pointer(utf16("TLS 配置已保存。协议、监听地址和证书变更需要重启服务后生效。"))), uintptr(unsafe.Pointer(utf16("webd-go"))), 0x40)
 			procDestroyWin.Call(hwnd)
+		case idTLSExport:
+			certPath, keyPath, err := tlsExportCurrentCertificate(hwnd)
+			if err != nil {
+				procMessageBox.Call(hwnd, uintptr(unsafe.Pointer(utf16("导出失败：\n"+err.Error()))), uintptr(unsafe.Pointer(utf16("导出证书/私钥"))), 0x10)
+				return 0
+			}
+			if certPath != "" {
+				msg := "已导出当前证书和私钥：\n\n证书链：" + certPath + "\n私钥：" + keyPath + "\n\n请妥善保管私钥，不要发送给不可信的人。"
+				procMessageBox.Call(hwnd, uintptr(unsafe.Pointer(utf16(msg))), uintptr(unsafe.Pointer(utf16("导出成功"))), 0x40)
+			}
 		case idTLSCancel:
 			procDestroyWin.Call(hwnd)
 		}
@@ -429,6 +444,7 @@ func guiTLSConfigDialog() {
 		tlsStatusText = "当前使用进程环境变量中的 AliDNS 凭据；填写后可改用 DPAPI 保存。"
 	}
 
+	tlsButtonModern(hwnd, idTLSExport, "导出证书/私钥", 420, 614, 160, 32, tlsFontBtn)
 	tlsButtonModern(hwnd, idTLSCancel, "取消", 596, 614, 100, 32, tlsFontBtn)
 	tlsButtonModern(hwnd, idTLSSave, "保存配置", 708, 614, 148, 32, tlsFontBtn)
 	guiLoadTLSControls()

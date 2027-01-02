@@ -1954,8 +1954,12 @@ func localIP() string {
 func accessURLs(cfg *Config) []string {
 	seen := map[string]bool{}
 	var out []string
+	scheme := "http"
+	if cfg.Protocol == "https" {
+		scheme = "https"
+	}
 	add := func(host, port string) {
-		u := "http://" + net.JoinHostPort(host, port) + "/"
+		u := scheme + "://" + net.JoinHostPort(host, port) + "/"
 		if !seen[u] {
 			seen[u] = true
 			out = append(out, u)

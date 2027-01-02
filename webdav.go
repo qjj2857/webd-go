@@ -641,11 +641,15 @@ func (fs secureDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error
 
 func webDAVTLSFiles(cfg *Config) (cert, key string) {
 	cert, key = cfg.WebDAVTLSCert, cfg.WebDAVTLSKey
+	base := configDiskPath(cfg)
+	if base == "" {
+		base = cfg.Path
+	}
 	if cert != "" && !filepath.IsAbs(cert) {
-		cert = filepath.Join(filepath.Dir(cfg.Path), cert)
+		cert = filepath.Join(filepath.Dir(base), cert)
 	}
 	if key != "" && !filepath.IsAbs(key) {
-		key = filepath.Join(filepath.Dir(cfg.Path), key)
+		key = filepath.Join(filepath.Dir(base), key)
 	}
 	return cert, key
 }
