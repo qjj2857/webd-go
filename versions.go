@@ -339,6 +339,81 @@ func (s *Server) listVersions(user, virtual string, base Perm) ([]fileVersion, e
 	sort.Slice(items, func(i, j int) bool { return items[i].Created.After(items[j].Created) })
 	return items, nil
 }
+func (s *Server) handleVersionContent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		httpErr(w, 405, "method not allowed")
+		return
+	}
+	perm, user, _, _ := s.auth(r)
+	if !perm.Has(PermR) {
+		httpErr(w, 403, "no read permission")
+		return
+	}
+	virtual := r.URL.Query().Get("path")
+	id := r.URL.Query().Get("id")
+	if len(id) != 32 {
+		httpErr(w, 404, "version not found")
+		return
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		httpErr(w, 404, "version not found")
+		return
+	}
+	key, rel, days, ok := s.versionInfo(user, virtual, perm)
+	if !ok || days <= 0 {
+		httpErr(w, 404, "version not found")
+		return
+	}
+	items, err := s.listVersions(user, virtual, perm)
+	if err != nil {
+		httpErr(w, 404, "version not found")
+		return
+	}
+	var selected *fileVersion
+	for i := range items {
+		if items[i].ID == id {
+			selected = &items[i]
+			break
+		}
+	}
+	if selected == nil {
+		httpErr(w, 404, "version not found")
+		return
+	}
+	if !isTextExt(rel) || selected.Size > maxEditSize {
+		httpErr(w, 415, "text preview unavailable")
+		return
+	}
+	_, _, _, _, valid := parseVersionName(selected.Name)
+	if !valid {
+		httpErr(w, 404, "version not found")
+		return
+	}
+	full := filepath.Join(s.versionDir(key, rel), selected.Name)
+	unlock := s.lockFile(full, false)
+	defer unlock()
+	f, err := os.Open(full)
+	if err != nil {
+		httpErr(w, 404, "version not found")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > maxEditSize {
+		httpErr(w, 415, "text preview unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", "inline; filename=version.txt")
+	w.Header().Set("Cache-Control", "no-store")
+	s.auditPrivateRead(user, "web", userPath{virtual: virtual, shareID: key, shareRel: rel}, clientIP(r))
+	if r.Method == http.MethodGet {
+		_, _ = io.Copy(w, io.LimitReader(f, maxEditSize+1))
+	}
+}
+
 func (s *Server) handleVersions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		httpErr(w, 405, "method not allowed")

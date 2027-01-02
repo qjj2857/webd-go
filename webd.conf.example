@@ -17,23 +17,23 @@ Webd.Root "web"
 Webd.Listen 9212
 # Webd.Listen [::]:9212,Dual
 
-# WebDAV 独立监听，默认关闭。启用后未配置监听地址时默认使用 9213；端口可自行设置。
+# 兼容模式（Webd.Protocol 留空）：WebDAV 可独立监听，默认关闭，默认端口 9213。
 # WebDAV 复用下方 Webd.User / Webd.Guest 认证及共享目录。
 # WebDAV 与网页权限映射：PROPFIND=l，GET/HEAD=r，PUT/MKCOL/LOCK=u，
 # UNLOCK/PROPPATCH=u，DELETE=m，MOVE=mu，COPY=rlmu。禁止跨共享复制和移动。
 # Webd.WebDAV true
-# Webd.WebDAV.Listen 9213
-# Webd.WebDAV.Listen 0.0.0.0:8443  # HTTPS 端口可配置，不固定为 443
-# 网页与管理 API 统一 HTTPS 入口；管理员分别配置 HTTP Webd.Listen 和此 HTTPS listener。
-# Webd.HTTPS.Listen 0.0.0.0:8444
-# 可将同端口的指定 Host 分流到 WebDAV，其余 Host 仍由网页服务处理。
-# Webd.HTTPS.WebDAVHost dav.example.com
-
-# 配置证书和私钥后 WebDAV 监听使用 HTTPS；两项必须同时配置。
-# 相对路径相对于当前配置文件（默认 web-go.conf）所在目录。证书可使用 PEM fullchain。
-# Webd.WebDAV.TLSCert "cert/fullchain.pem"
-# Webd.WebDAV.TLSKey "cert/privatekey.pem"
-# 手动 PEM 每分钟重新加载；私钥请放在共享目录之外。
+# 统一协议模式：网页、API 和 WebDAV 同时 HTTP 或同时 HTTPS。
+# HTTP 示例：
+# Webd.Protocol http
+# Webd.Listen 0.0.0.0:9212
+# HTTPS 示例（移除上一行 HTTP 设置）：
+# Webd.Protocol https
+# Webd.Listen 0.0.0.0:8443   # HTTPS 端口可配置，不固定为 443
+# Webd.WebDAV.Host dav.example.com
+# 统一 HTTPS 模式使用 ACME；SAN 必须覆盖网页、管理和 WebDAV Host。
+# Webd.WebDAV.TLSCert/Key 只用于 Protocol 留空的兼容模式，必须同时设置。
+# 相对路径相对于当前配置文件（默认 web-go.conf）所在目录；私钥请放共享根之外。
+# 手动 PEM 每分钟重新加载。
 # 或使用 Let's Encrypt + 阿里云 DNS-01（与上述手动配置互斥）。
 # 配置目录必须在共享根之外；域名用小写 ASCII，以空格分隔。
 # 进程环境提供 WEBD_ALI_ACCESS_KEY_ID、WEBD_ALI_ACCESS_KEY_SECRET，切勿写入配置。
@@ -44,7 +44,7 @@ Webd.Listen 9212
 # 仅当已阅读并同意 Let's Encrypt 服务协议后才启用下一项。
 # Webd.ACME.AgreeTOS true
 # Staging 测试证书不受 Windows 信任。正式签发请显式改为 false 并重启。
-# 首次签发失败时启动终止，不回退 HTTP。之后每 12 小时检查续期。
+# 首次签发失败时拒绝启动，不回退到 HTTP。之后每 12 小时检查续期。
 # 账户和证书状态保存到配置文件名加 .acme 或 .acme-staging；
 # Windows 使用当前运行账户 DPAPI，Unix 使用 0600 明文文件，目录须限制权限。
 

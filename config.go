@@ -98,13 +98,13 @@ type PrivateGrant struct {
 }
 
 type Config struct {
-	Root             string
-	Path             string
-	Listen           []string
-	WebDAV           bool
-	WebDAVListen     []string
-	HTTPSListen      []string
-	HTTPSWebDAVHosts []string
+	Root         string
+	Path         string
+	Listen       []string
+	WebDAV       bool
+	WebDAVListen []string
+	Protocol     string
+	WebDAVHosts  []string
 
 	WebDAVTLSCert string
 	WebDAVTLSKey  string
@@ -248,13 +248,13 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			if len(toks) > 1 {
 				cfg.WebDAVListen = append(cfg.WebDAVListen, toks[1])
 			}
-		case "webd.https.listen":
+		case "webd.protocol":
 			if len(toks) > 1 {
-				cfg.HTTPSListen = append(cfg.HTTPSListen, toks[1])
+				cfg.Protocol = strings.ToLower(toks[1])
 			}
-		case "webd.https.webdavhost":
+		case "webd.webdav.host":
 			if len(toks) > 1 {
-				cfg.HTTPSWebDAVHosts = append(cfg.HTTPSWebDAVHosts, toks[1:]...)
+				cfg.WebDAVHosts = append(cfg.WebDAVHosts, toks[1:]...)
 			}
 
 		case "webd.acme.domains":

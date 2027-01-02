@@ -60,18 +60,21 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 			dlog("cleaned %d leftover upload temp file(s)", n)
 		}
 	}()
+	if err := validateProtocol(cfg); err != nil {
+		return err
+	}
 	srv := newServer(cfg)
 	done := make(chan struct{})
 	var listeners []boundHTTP
 	var manager *certManager
 	var err error
-	if cfg.WebDAV || len(cfg.HTTPSListen) > 0 {
+	if cfg.Protocol == "https" || cfg.Protocol == "" && cfg.WebDAV {
 		manager, err = newCertManager(cfg)
 		if err != nil {
 			return fmt.Errorf("TLS certificate setup: %w", err)
 		}
-		if len(cfg.HTTPSListen) > 0 && manager == nil {
-			return fmt.Errorf("Webd.HTTPS.Listen requires TLS certificate or ACME configuration")
+		if cfg.Protocol == "https" && manager == nil {
+			return fmt.Errorf("Webd.Protocol https requires a TLS certificate or ACME configuration")
 		}
 		if manager != nil {
 			go manager.watch(done)
@@ -85,12 +88,24 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 		listeners = append(listeners, boundHTTP{server: &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: idle, TLSConfig: tm}, listener: ln, tlsConfig: tm})
 		return nil
 	}
+	var webHandler http.Handler = srv
+	var webTLS *tls.Config
+	if cfg.Protocol != "" {
+		if cfg.Protocol == "https" {
+			webTLS = manager.tlsConfig()
+		}
+		var davHandler http.Handler
+		if cfg.WebDAV {
+			davHandler = srv.webDAVHandler()
+		}
+		webHandler = protocolMux(srv, davHandler, cfg.WebDAVHosts)
+	}
 	for _, spec := range cfg.Listen {
-		if err = add(spec, srv, 60*time.Second, nil); err != nil {
+		if err = add(spec, webHandler, 60*time.Second, webTLS); err != nil {
 			break
 		}
 	}
-	if err == nil && cfg.WebDAV {
+	if err == nil && cfg.WebDAV && cfg.Protocol == "" {
 		var tc *tls.Config
 		if manager != nil {
 			tc = manager.tlsConfig()
@@ -98,22 +113,6 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 		handler := srv.webDAVHandler()
 		for _, spec := range cfg.WebDAVListen {
 			if err = add(spec, handler, 120*time.Second, tc); err != nil {
-				break
-			}
-		}
-	}
-	if err == nil && len(cfg.HTTPSListen) > 0 {
-		var tc *tls.Config
-		if manager != nil {
-			tc = manager.tlsConfig()
-		}
-		var davHandler http.Handler
-		if cfg.WebDAV {
-			davHandler = srv.webDAVHandler()
-		}
-		handler := httpsMux(srv, davHandler, cfg.HTTPSWebDAVHosts)
-		for _, spec := range cfg.HTTPSListen {
-			if err = add(spec, handler, 60*time.Second, tc); err != nil {
 				break
 			}
 		}

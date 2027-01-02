@@ -113,23 +113,20 @@
 
 ### WebDAV（实验性，需重启）
 
-可启用独立 WebDAV 监听，复用 `Webd.User` / `Webd.Guest` 账号与共享根目录。当前实现使用 Go 的 `golang.org/x/net/webdav`，包含 PROPFIND、GET/HEAD、PUT、MKCOL、DELETE、COPY、MOVE、LOCK/UNLOCK 和 PROPPATCH。权限映射为：列目录 `l`、读取 `r`、上传/建目录/锁定/解锁/属性修改 `u`、删除 `m`、移动 `mu`、复制 `rlmu`（不支持跨共享移动或复制）；WebDAV 上传到共享根目录也遵循 `Webd.AllowRootUpload`。DELETE 会移入 `.Trash`，上传使用同目录临时文件并在完成后替换。
+WebDAV 复用 `Webd.User` / `Webd.Guest` 账号与共享根目录。实现 PROPFIND、GET/HEAD、PUT、MKCOL、DELETE、COPY、MOVE、LOCK/UNLOCK 和 PROPPATCH。权限映射为列目录 `l`、读取 `r`、上传/建目录/锁定/解锁/属性修改 `u`、删除 `m`、移动 `mu`、复制 `rlmu`；不支持跨共享移动或复制。DELETE 移入 `.Trash`，上传在完整接收后替换。
+
+新部署可显式选择统一协议：
 
 ```conf
+Webd.Protocol http
+Webd.Listen 0.0.0.0:9212
 Webd.WebDAV true
-Webd.WebDAV.Listen 9213
-# 网页和管理 API 可另开统一 HTTPS 监听，端口可配置，不固定为 443
-# Webd.HTTPS.Listen 0.0.0.0:8443
-# 同一 TLS 端口可按 Host 将 DAV 请求分流到 WebDAV
-# Webd.HTTPS.WebDAVHost dav.example.com
-# TLS 两项都配置时 WebDAV 使用 HTTPS；手动 PEM 与下方的自动申请二选一
-Webd.WebDAV.TLSCert "cert/fullchain.pem"
-Webd.WebDAV.TLSKey "cert/privatekey.pem"
+Webd.WebDAV.Host dav.example.com
 ```
 
-`Webd.WebDAV` 默认关闭；未指定 `Webd.WebDAV.Listen` 时默认监听 `9213`。证书相对路径以 `web-go.conf`（或 `-c` 指定配置文件）所在目录为基准。WebDAV 独立 HTTPS 端口由 `Webd.WebDAV.Listen` 配置；网页和管理 API HTTPS 入口由 `Webd.HTTPS.Listen` 配置。两者都可配置端口，不固定为 443。Windows 可尝试映射 `https://服务器:端口/`（证书需由客户端现有信任链认可）；尚未完成 Windows 10/11 原生客户端与 Office 的实机验收。Windows WebClient 默认文件大小限制和大目录行为仍由客户端决定；超限文件使用网页端。
+把 `Webd.Protocol` 改为 `https` 时，网页、管理 API 和 WebDAV 都在同一组 `Webd.Listen` 地址上使用 HTTPS。端口可配置（例如 `8443`），不固定为 443。ACME DNS-01 或手动证书成功加载后才启用 HTTPS；证书加载或签发失败时直接拒绝启动，不回退为 HTTP。管理员若要明文服务，可明确选择 `Webd.Protocol http`。证书 SAN 必须覆盖网页与 WebDAV Host。`Webd.WebDAV.Host` 只用于同端口分流，其他 Host 提供网页及管理 API。没有配置 Protocol 的旧配置继续按兼容模式独立监听 `Webd.Listen` 和 `Webd.WebDAV.Listen`。
 
-手动 PEM 每分钟重新加载，文件不匹配或过期时保留旧证书。自动模式请参考 [webd.conf.example](webd.conf.example) 的 Webd.ACME 配置。使用受限域名的阿里云 RAM 账号，仅向服务进程提供环境变量，不要将密钥放入配置文件、启动参数或日志。服务启动时若无可用证书，必须先成功签发才能启动 WebDAV。每 12 小时检查，在剩余有效期少于总时长三分之一或 30 天（取较小值）时续期。更改域名、账户设置或监听地址需重启。测试环境和正式环境分开存储，切换 Windows 运行账户前需考虑 DPAPI 账户绑定。自动模式可用于 WebDAV 和 `Webd.HTTPS.Listen`。统一入口承载的所有域名必须包含在 `Webd.ACME.Domains`。管理员分别配置 `Webd.Listen` HTTP 和 `Webd.HTTPS.Listen` HTTPS；证书不可用时 HTTPS 启动失败，不会自动回退。`Webd.HTTPS.WebDAVHost` 可将同端口的指定 Host 分流至 WebDAV，其他 Host 服务网页和管理 API。尚未实测公网签发。
+ACME 使用受限域名的阿里云 RAM 账号，并仅通过服务进程环境变量提供密钥。自动续期每 12 小时检查，临近到期时续期并热加载；具体参数见 [webd.conf.example](webd.conf.example)。明文 HTTP 仅在管理员明确配置 `Webd.Protocol http` 时启用。测试环境证书不受 Windows 默认信任；尚未实测公网签发，也未完成 Windows 10/11 原生挂载和 Office 编辑验收。
 
 Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/WebDAV.ps1)。默认只读检查，映射时由 Windows 提示输入密码。脚本不会启动服务、修改注册表或安装证书。若 WebClient 未运行，请由本机管理员确认策略。断开时仅处理与指定服务器匹配的网络盘。
 

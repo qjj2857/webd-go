@@ -437,6 +437,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/versions":
 		s.handleVersions(w, r)
 		return
+	case "/api/version/content":
+		s.handleVersionContent(w, r)
+		return
 	case "/api/version/restore":
 		s.handleVersionRestore(w, r)
 		return

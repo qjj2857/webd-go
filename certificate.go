@@ -57,7 +57,7 @@ func validateACME(cfg *Config) error {
 		return errors.New("Webd.ACME.AgreeTOS must explicitly accept Let's Encrypt terms")
 	}
 	if cfg.WebDAVTLSCert != "" || cfg.WebDAVTLSKey != "" {
-		return errors.New("choose either manual WebDAV TLS or ACME")
+		return errors.New("choose either manual TLS or ACME")
 	}
 	addr, err := mail.ParseAddress(cfg.ACMEEmail)
 	if err != nil || addr.Address != cfg.ACMEEmail {
@@ -243,6 +243,11 @@ func newCertManager(cfg *Config) (*certManager, error) {
 		}
 		if err := m.manual(cert, key); err != nil {
 			return nil, err
+		}
+		for _, host := range cfg.WebDAVHosts {
+			if err := m.active.Load().Leaf.VerifyHostname(hostOnly(host)); err != nil {
+				return nil, errors.New("manual certificate does not cover WebDAV Host")
+			}
 		}
 		return m, nil
 	}

@@ -11,6 +11,40 @@ import (
 	"time"
 )
 
+func TestVersionContentPreview(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "note.txt")
+	_ = os.WriteFile(file, []byte("current"), 0600)
+	reader := PermR | PermL
+	writer := reader | PermU
+	cfg := &Config{Root: root, Users: []User{{Name: "owner", Pass: "pw", Perms: writer}, {Name: "reader", Pass: "pw", Perms: reader}}, Shares: map[string]Share{"docs": {Root: "."}}, Grants: []Grant{{Share: "docs", Subject: "owner", Perms: writer}, {Share: "docs", Subject: "reader", Perms: reader}}, VersionDays: map[string]int{"docs": 30}}
+	s := newServer(cfg)
+	if e := s.archiveVersion("owner", "/docs/note.txt", writer, file, "note.txt", "web"); e != nil {
+		t.Fatal(e)
+	}
+	items, e := s.listVersions("reader", "/docs/note.txt", reader)
+	if e != nil || len(items) != 1 {
+		t.Fatalf("list %+v %v", items, e)
+	}
+	req := httptest.NewRequest("GET", "/api/version/content?path="+url.QueryEscape("/docs/note.txt")+"&id="+items[0].ID, nil)
+	req.SetBasicAuth("reader", "pw")
+	if _, r, days, ok := s.versionInfo("reader", "/docs/note.txt", reader); !ok || days != 30 || !isTextExt(r) {
+		t.Fatalf("version info %s %d %v", r, days, ok)
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != 200 || w.Body.String() != "current" || w.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("preview %d %s", w.Code, w.Body)
+	}
+	req = httptest.NewRequest("GET", "/api/version/content?path="+url.QueryEscape("/private/hidden.exe")+"&id="+items[0].ID, nil)
+	req.SetBasicAuth("reader", "pw")
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code == 200 {
+		t.Fatal("cross-path preview accepted")
+	}
+}
+
 func TestFileVersionsArchiveListRestore(t *testing.T) {
 	root := t.TempDir()
 	_ = os.Mkdir(filepath.Join(root, "docs"), 0700)
