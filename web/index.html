@@ -541,6 +541,12 @@ function unsavedDialog() {
 }
 
 /* ---------- auth UI ---------- */
+async function openPrivateShares(){
+ const dlg=el('div','dialog');dlg.appendChild(el('h3','dlg-title','私人文件夹共享'));dlg.appendChild(el('p','dlg-sub','只能分享自己的私人文件夹；对方必须是已存在账号。授权权限只支持 r（读取）、l（列目录）、u（编辑）。'));const rows=el('div','admin-rows');dlg.appendChild(rows);
+ const form=el('div','admin-config');form.style.display='grid';form.style.gap='8px';const mk=(placeholder,value='')=>{const i=el('input','input');i.placeholder=placeholder;i.value=value;form.appendChild(i);return i;};const recipient=mk('接收人账号'),folder=mk('私人目录路径，例如 项目/周报'),perms=mk('权限：r、rl 或 rlu','rl');const add=el('button','btn primary','分享文件夹'),reload=el('button','btn ghost','刷新列表'),close=el('button','btn ghost','关闭');const actions=el('div','dlg-actions');actions.append(add,reload,close);dlg.append(form,actions);const ref=openDialog(dlg);close.onclick=ref.close;
+ async function load(){rows.innerHTML='';const r=await fetch('/api/private/shares',{cache:'no-store'}),j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||'无法读取共享');for(const g of j.shares||[]){const row=el('div','admin-row');row.appendChild(el('div','',`${g.owner===state.user?'我分享给 '+g.subject:'来自 '+g.owner} · ${g.path} · ${g.perms}`));const revoke=el('button','btn danger sm','撤销');revoke.onclick=async()=>{if(!confirm(`撤销 ${g.owner} → ${g.subject} 的 ${g.path} 授权？`))return;revoke.disabled=true;try{const res=await fetch('/api/private/shares',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify(g)});if(!res.ok)throw Error((await res.json()).error||'撤销失败');toast('共享已撤销','ok');await load();}catch(e){toast(e.message,'err');revoke.disabled=false}};row.appendChild(revoke);rows.appendChild(row)}if(!j.shares?.length)rows.appendChild(el('div','admin-empty','暂无相关共享'));}
+ add.onclick=async()=>{add.disabled=true;try{const res=await fetch('/api/private/shares',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:recipient.value.trim(),path:folder.value.trim(),perms:perms.value.trim()})});const j=await res.json().catch(()=>({}));if(!res.ok)throw Error(j.error||'分享失败');toast('文件夹已共享','ok');recipient.value='';await load();}catch(e){toast(e.message,'err')}finally{add.disabled=false}};reload.onclick=()=>load().catch(e=>toast(e.message,'err'));await load().catch(e=>{rows.textContent=e.message||'读取失败'});
+}
 function parseUserCSV(text){
   text=text.replace(/^\uFEFF/,'');
   const rows=[];let row=[],field='',quoted=false,closedQuote=false;
@@ -636,6 +642,7 @@ function updateAuthUI() {
     const av = el('div','avatar', (state.user || '?').slice(0,1)); av.title = state.user;
     chip.appendChild(av);
     chip.appendChild(el('span','name', state.user));
+    const shares=el('button');shares.title='管理私人文件夹共享';shares.className='icon-btn';shares.textContent='共享';shares.onclick=openPrivateShares;chip.appendChild(shares);
     const admin = el('button'); admin.title = '管理后台'; admin.className = 'icon-btn'; admin.textContent = '管理';
     admin.onclick = openAdminPanel;
     chip.appendChild(admin);

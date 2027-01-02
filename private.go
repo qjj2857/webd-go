@@ -3,6 +3,10 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -208,6 +212,166 @@ func (s *Server) resolvePrivatePath(user, clean string, base Perm) (userPath, in
 		return userPath{}, 404
 	}
 	return userPath{rel: rel, full: full, virtual: clean, shareID: "private:" + target, shareRoot: rootRel, shareRel: rest, perms: base, owner: target}, 0
+}
+func (s *Server) handlePrivateShares(w http.ResponseWriter, r *http.Request) {
+	_, user, logged, failed := s.auth(r)
+	if failed || !logged || user == "" {
+		httpErr(w, 401, "unauthorized")
+		return
+	}
+	live := s.liveCfg()
+	switch r.Method {
+	case http.MethodGet:
+		var out []PrivateGrant
+		for _, g := range live.privateGrants {
+			if g.Owner == user || g.Subject == user {
+				out = append(out, g)
+			}
+		}
+		writeJSON(w, 200, map[string]any{"shares": out})
+		return
+	case http.MethodPost, http.MethodDelete:
+	default:
+		httpErr(w, 405, "method not allowed")
+		return
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || r.TLS == nil && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+		httpErr(w, 403, "share changes require HTTPS or a local connection")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var in adminPrivateGrant
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(&in); err != nil {
+		httpErr(w, 400, "invalid share request")
+		return
+	}
+	var tail any
+	if err = dec.Decode(&tail); err != io.EOF {
+		httpErr(w, 400, "config body must contain one JSON object")
+		return
+	}
+	if (r.Method == http.MethodPost && in.Owner != "" && in.Owner != user) || (r.Method == http.MethodDelete && (in.Owner == "" || in.Subject == "" || in.Owner != user && in.Subject != user)) || in.Subject == "" || !validAdminName(in.Subject) || !validAdminName(in.Owner) && in.Owner != "" || strings.ContainsAny(in.Path, "\\\"\\r\\n") || in.Perms == "" || validPermissionText(in.Perms) != nil {
+		httpErr(w, 400, "invalid share details")
+		return
+	}
+	clean, ok := normalizeVirtualPath("/" + in.Path)
+	if !ok || strings.Trim(clean, "/") != in.Path || hiddenPath(in.Path) {
+		httpErr(w, 400, "invalid private folder path")
+		return
+	}
+	perms := parsePerm(in.Perms)
+	if !perms.Has(PermR) || perms&^(PermR|PermL|PermU) != 0 {
+		httpErr(w, 400, "permissions must include r and may only use r/l/u")
+		return
+	}
+	if r.Method == http.MethodPost && !live.knownUser(in.Subject) {
+		httpErr(w, 400, "recipient does not exist")
+		return
+	}
+	if r.Method == http.MethodPost {
+		in.Owner = user
+	}
+	if r.Method == http.MethodPost {
+		if in.Subject == user {
+			httpErr(w, 400, "cannot share with yourself")
+			return
+		}
+		target, code := s.resolvePrivatePath(user, "@private/"+in.Path, PermR|PermL|PermU|PermS)
+		if code != 0 {
+			httpErr(w, 404, "private folder not found")
+			return
+		}
+		st, err := os.Stat(target.full)
+		if err != nil || !st.IsDir() {
+			httpErr(w, 400, "share target must be an existing folder")
+			return
+		}
+	}
+	s.adminConfigMu.Lock()
+	defer s.adminConfigMu.Unlock()
+	if !s.liveCfg().private {
+		httpErr(w, 409, "private spaces are disabled")
+		return
+	}
+	s.confMu.Lock()
+	old, err := os.ReadFile(s.cfg.Path)
+	if err != nil {
+		s.confMu.Unlock()
+		httpErr(w, 500, "cannot read configuration")
+		return
+	}
+	version := sha256.Sum256(old)
+	inConfig := adminConfigInput{Version: hex.EncodeToString(version[:]), Private: ptrBool(s.liveCfg().private), TrashDays: ptrInt(s.liveCfg().trashDays), BrowserTitle: ptrString(s.liveCfg().browserTitle), BrandText: ptrString(s.liveCfg().brandText), VersionDays: cloneIntMap(s.liveCfg().versionDays), PrivateQuotas: ptrQuotas(cloneInt64Map(s.liveCfg().privateQuotas))}
+	for _, u := range s.liveCfg().users {
+		inConfig.Users = append(inConfig.Users, adminConfigUser{Name: u.Name, Perms: u.Perms.String()})
+	}
+	for g, m := range s.liveCfg().groups {
+		inConfig.Groups = ensureAdminGroups(inConfig.Groups)
+		inConfig.Groups[g] = append([]string(nil), m...)
+	}
+	for id, sh := range s.liveCfg().shares {
+		inConfig.Shares = append(inConfig.Shares, adminConfigShare{ID: id, Name: sh.Name, Root: sh.Root})
+	}
+	for _, g := range s.liveCfg().grants {
+		inConfig.Grants = append(inConfig.Grants, adminConfigGrant{Share: g.Share, Subject: g.Subject, Perms: g.Perms.String()})
+	}
+	inConfig.Admins = append([]string(nil), s.liveCfg().admins...)
+	removed := false
+	for _, g := range s.liveCfg().privateGrants {
+		if g.Owner == in.Owner && g.Subject == in.Subject && g.Path == in.Path && (g.Owner == user || g.Subject == user) {
+			removed = true
+			if r.Method == http.MethodPost {
+				httpErr(w, 409, "share already exists")
+				return
+			}
+			continue
+		}
+		inConfig.PrivateGrants = append(inConfig.PrivateGrants, adminPrivateGrant{Owner: g.Owner, Subject: g.Subject, Path: g.Path, Perms: g.Perms.String()})
+	}
+	if r.Method == http.MethodPost {
+		inConfig.PrivateGrants = append(inConfig.PrivateGrants, adminPrivateGrant{Owner: user, Subject: in.Subject, Path: in.Path, Perms: perms.String()})
+	} else if !removed {
+		httpErr(w, 404, "share not found")
+		return
+	}
+	if err = validateAdminInput(inConfig); err != nil {
+		httpErr(w, 400, err.Error())
+		return
+	}
+	candidate, err := rewriteAdminConfig(old, inConfig)
+	if err == nil {
+		err = atomicConfigReplace(s.cfg.Path, candidate)
+	}
+	s.confMu.Unlock()
+	if err != nil {
+		httpErr(w, 500, "cannot save share configuration")
+		return
+	}
+	if _, err = s.ReloadConfig(); err != nil {
+		_ = atomicConfigReplaceNoBackup(s.cfg.Path, old)
+		_, _ = s.ReloadConfig()
+		httpErr(w, 500, "share update failed; previous config restored")
+		return
+	}
+	action := "private-share"
+	if r.Method == http.MethodDelete {
+		action = "private-unshare"
+	}
+	s.recordAudit(user, "admin", action, "/@private/"+in.Path, "/@shared/"+in.Owner+"/"+in.Path, clientIP(r))
+	writeJSON(w, 200, map[string]bool{"saved": true})
+}
+func ptrBool(v bool) *bool                           { return &v }
+func ptrInt(v int) *int                              { return &v }
+func ptrString(v string) *string                     { return &v }
+func ptrQuotas(v map[string]int64) *map[string]int64 { return &v }
+func ensureAdminGroups(m map[string][]string) map[string][]string {
+	if m == nil {
+		return map[string][]string{}
+	}
+	return m
 }
 func (s *Server) auditPrivateRead(user, source string, p userPath, ip string) {
 	if strings.HasPrefix(p.virtual, "@users/") || p.virtual == "@users" {

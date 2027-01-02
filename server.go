@@ -431,6 +431,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/admin/audit":
 		s.handleAdminAudit(w, r)
 		return
+	case "/api/private/shares":
+		s.handlePrivateShares(w, r)
+		return
 	case "/api/trash":
 		s.handleTrash(w, r)
 		return

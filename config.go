@@ -91,10 +91,10 @@ type Grant struct {
 	Perms   Perm
 }
 type PrivateGrant struct {
-	Owner   string
-	Subject string
-	Path    string
-	Perms   Perm
+	Owner   string `json:"owner"`
+	Subject string `json:"subject"`
+	Path    string `json:"path"`
+	Perms   Perm   `json:"perms"`
 }
 
 type Config struct {
