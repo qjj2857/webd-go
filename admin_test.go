@@ -48,3 +48,37 @@ func TestAdminOverviewRequiresExplicitAdmin(t *testing.T) {
 		})
 	}
 }
+
+func TestMeAndListExposeIsAdminFlag(t *testing.T) {
+	s := newServer(&Config{
+		Root: t.TempDir(), Guest: 0,
+		Users: []User{
+			{Name: "staff", Pass: "pw", Perms: PermR | PermL},
+			{Name: "admin", Pass: "pw", Perms: PermR | PermL},
+		},
+		Admins: []string{"admin"},
+	})
+	for _, tc := range []struct {
+		user string
+		want bool
+	}{{"staff", false}, {"admin", true}} {
+		for _, target := range []string{"/api/me", "/api/list?path=/"} {
+			req := httptest.NewRequest("GET", target, nil)
+			req.SetBasicAuth(tc.user, "pw")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != 200 {
+				t.Fatalf("%s %s = %d %s", tc.user, target, w.Code, w.Body.String())
+			}
+			var payload struct {
+				IsAdmin bool `json:"is_admin"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.IsAdmin != tc.want {
+				t.Fatalf("%s %s is_admin=%v want %v body=%s", tc.user, target, payload.IsAdmin, tc.want, w.Body.String())
+			}
+		}
+	}
+}

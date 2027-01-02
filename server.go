@@ -406,7 +406,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/me":
 		perm, user, logged, _ := s.auth(r)
-		writeJSON(w, 200, map[string]any{"perms": perm.String(), "user": user, "logged": logged})
+		writeJSON(w, 200, map[string]any{"perms": perm.String(), "user": user, "logged": logged, "is_admin": s.liveCfg().isAdmin(user)})
 		return
 	case "/api/login":
 		s.handleLogin(w, r)
@@ -827,7 +827,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		if clean == "@users" {
 			s.auditPrivateRead(user, "web", up, clientIP(r))
-			writeJSON(w, 200, map[string]any{"path": "/@users/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": live.privateEntries(user, true)})
+			writeJSON(w, 200, map[string]any{"path": "/@users/", "perms": up.perms.String(), "user": user, "logged": logged, "is_admin": live.isAdmin(user), "entries": live.privateEntries(user, true)})
 			return
 		}
 		entries := []listEntry{}
@@ -854,7 +854,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		writeJSON(w, 200, map[string]any{"path": "/" + clean + "/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": entries})
+		writeJSON(w, 200, map[string]any{"path": "/" + clean + "/", "perms": up.perms.String(), "user": user, "logged": logged, "is_admin": live.isAdmin(user), "entries": entries})
 		return
 	}
 	if len(liveShares) > 0 && !live.isAdmin(user) {
@@ -880,7 +880,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 				entries = append(entries, listEntry{Name: id, Dir: true})
 			}
 			sort.Slice(entries, func(i, j int) bool { return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name) })
-			writeJSON(w, 200, map[string]any{"path": "/", "perms": s.effectivePerm(user, perm).String(), "user": user, "logged": logged, "entries": entries})
+			writeJSON(w, 200, map[string]any{"path": "/", "perms": s.effectivePerm(user, perm).String(), "user": user, "logged": logged, "is_admin": live.isAdmin(user), "entries": entries})
 			return
 		}
 	}
@@ -988,7 +988,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	dlog("list %s: %d entries", outPath, len(entries))
 	writeJSON(w, 200, map[string]any{
-		"path": outPath, "perms": perm.String(), "user": user, "logged": logged, "entries": entries,
+		"path": outPath, "perms": perm.String(), "user": user, "logged": logged, "is_admin": live.isAdmin(user), "entries": entries,
 	})
 }
 
@@ -1881,7 +1881,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			http.SetCookie(w, &http.Cookie{Name: "u", Value: tok, Path: "/", MaxAge: 7 * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 			dlog("login ok user=%s perms=%s ip=%s", u.Name, u.Perms, ip)
-			writeJSON(w, 200, map[string]any{"user": u.Name, "perms": u.Perms.String()})
+			writeJSON(w, 200, map[string]any{"user": u.Name, "perms": u.Perms.String(), "is_admin": s.liveCfg().isAdmin(u.Name)})
 			return
 		}
 	}

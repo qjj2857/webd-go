@@ -1718,6 +1718,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"perms":    respPerm.String(),
 		"user":     user,
 		"logged":   logged,
+		"is_admin": s.liveCfg().isAdmin(user),
 	})
 }
 
@@ -1746,5 +1747,6 @@ func (s *Server) handleSearchStatus(w http.ResponseWriter, r *http.Request) {
 		"perms":    perm.String(),
 		"user":     user,
 		"logged":   logged,
+		"is_admin": s.liveCfg().isAdmin(user),
 	})
 }
