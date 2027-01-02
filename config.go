@@ -188,7 +188,7 @@ func loadConfigFile(cfg *Config, path string) error {
 func loadConfigReader(cfg *Config, rd io.Reader) error {
 	sc := bufio.NewScanner(rd)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\ufeff"))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}

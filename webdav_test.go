@@ -17,6 +17,10 @@ func TestWebDAVAuthAndBasicOperations(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hello"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Mkdir(filepath.Join(root, ".Trash"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(root, ".Trash", "hidden.txt"), []byte("hidden"), 0600)
 	s := newServer(&Config{Root: root, Guest: 0, AllowRootUpload: true, Users: []User{{Name: "writer", Pass: "secret", Perms: PermR | PermL | PermU | PermM}}})
 	h := s.webDAVHandler()
 
@@ -32,7 +36,7 @@ func TestWebDAVAuthAndBasicOperations(t *testing.T) {
 	req.SetBasicAuth("writer", "secret")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	if w.Code != 207 || !strings.Contains(w.Body.String(), "hello.txt") {
+	if w.Code != 207 || !strings.Contains(w.Body.String(), "hello.txt") || strings.Contains(w.Body.String(), "hidden.txt") {
 		t.Fatalf("PROPFIND = %d %s", w.Code, w.Body.String())
 	}
 
@@ -90,7 +94,7 @@ func TestSecureDAVFSRejectsPrivateAndTraversalPaths(t *testing.T) {
 func TestWebDAVConfigParsing(t *testing.T) {
 	cfg := &Config{Bans: map[string]int64{}}
 	text := "Webd.WebDAV true\nWebd.WebDAV.Listen 9443\nWebd.WebDAV.TLSCert cert.pem\nWebd.WebDAV.TLSKey key.pem\n"
-	if err := loadConfigReader(cfg, strings.NewReader(text)); err != nil {
+	if err := loadConfigReader(cfg, strings.NewReader("\ufeff"+text)); err != nil {
 		t.Fatal(err)
 	}
 	if !cfg.WebDAV || len(cfg.WebDAVListen) != 1 || cfg.WebDAVListen[0] != "9443" || cfg.WebDAVTLSCert != "cert.pem" || cfg.WebDAVTLSKey != "key.pem" {

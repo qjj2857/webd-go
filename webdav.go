@@ -102,7 +102,7 @@ type secureDAVFS struct {
 func (fs secureDAVFS) resolved(name string) (string, string, error) {
 	rel, full, code := fs.server.resolve(name, fs.perms)
 	if code != 0 {
-		return "", "", os.ErrNotExist
+		return "", "", os.ErrPermission
 	}
 	return rel, full, nil
 }
@@ -133,7 +133,14 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 		return nil, os.ErrInvalid
 	}
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
-		return os.OpenFile(full, flag, mode.Perm())
+		f, err := os.Open(full)
+		if err != nil {
+			return nil, err
+		}
+		if st, err := f.Stat(); err == nil && st.IsDir() {
+			return &davReadDirFile{File: f, fs: fs, dirRel: rel}, nil
+		}
+		return f, nil
 	}
 	if !fs.perms.Has(PermU) || rel == "" || (path.Dir(rel) == "." && !fs.server.liveCfg().allowRootUpload) {
 		return nil, os.ErrPermission
@@ -152,6 +159,28 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 	}
 	body, _ := ctx.Value(uploadBodyKey{}).(*trackedBody)
 	return &davUploadFile{File: f, fs: fs, rel: rel, full: full, temp: tmp, body: body}, nil
+}
+
+type davReadDirFile struct {
+	*os.File
+	fs     secureDAVFS
+	dirRel string
+}
+
+func (f *davReadDirFile) Readdir(count int) ([]os.FileInfo, error) {
+	entries, err := f.File.Readdir(count)
+	if err != nil && len(entries) == 0 {
+		return entries, err
+	}
+	filtered := entries[:0]
+	for _, entry := range entries {
+		child := path.Join(f.dirRel, entry.Name())
+		if _, _, code := f.fs.server.resolve(child, f.fs.perms); code != 0 {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, err
 }
 
 type uploadBodyKey struct{}
