@@ -28,6 +28,8 @@ import (
 	"github.com/go-acme/lego/v4/registration"
 )
 
+var errACMEForeignState = errors.New("ACME state belongs to another Windows machine/user")
+
 // One atomic state file keeps the certificate and its matching private key together.
 type acmeState struct {
 	AccountKey   []byte
@@ -167,7 +169,7 @@ func (m *certManager) load() error {
 	}
 	data, err = protectState(data, true)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errACMEForeignState, err)
 	}
 	if err = json.Unmarshal(data, &m.state); err != nil {
 		return err
@@ -392,17 +394,23 @@ func newCertManagerMode(cfg *Config, issueNow bool) (*certManager, error) {
 		return nil, err
 	}
 	loadErr := m.load()
+	foreignState := errors.Is(loadErr, errACMEForeignState)
 	if loadErr != nil {
-		if !cfg.ACMEExportPEM {
+		if !foreignState {
 			return nil, loadErr
 		}
-		dlog("ACME state unavailable (%v); trying exported PEM", loadErr)
+		if !cfg.ACMEExportPEM {
+			return nil, errors.New("检测到本机无法解密 ACME 状态，已判定为从机；请开启 Webd.ACME.ExportPEM 并同步导入证书，或删除本机 .acme 文件后重新签发")
+		}
+		dlog("ACME state decrypt failed: treating this machine as secondary/import host")
 	}
 	if m.active.Load() == nil && cfg.ACMEExportPEM {
 		if importErr := m.loadImported(); importErr == nil {
 			m.imported = true
 			certPath, _ := exportedCertificatePaths(cfg)
 			dlog("loaded imported ACME certificate: %s", certPath)
+		} else if foreignState {
+			return nil, fmt.Errorf("检测到本机无法解密 ACME 状态，已判定为从机；导入证书不可用: %v", importErr)
 		} else if !os.IsNotExist(importErr) {
 			dlog("imported ACME certificate unavailable: %v", importErr)
 		}

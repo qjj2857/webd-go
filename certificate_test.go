@@ -279,3 +279,41 @@ func TestRewritePreservesACMEExportPEM(t *testing.T) {
 		t.Fatalf("export option lost: %s", out)
 	}
 }
+
+func TestForeignACMEStateTreatedAsSecondaryHost(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{
+		Path: filepath.Join(dir, "web-go.conf"), Root: t.TempDir(), WebDAV: true,
+		ACMEDomains: []string{"dav.example.com"}, ACMEEmail: "ops@example.com",
+		ACMEStaging: true, ACMEAgree: true, ACMEExportPEM: true,
+	}
+	t.Setenv("WEBD_ALI_ACCESS_KEY_ID", "")
+	t.Setenv("WEBD_ALI_ACCESS_KEY_SECRET", "")
+	statePath, err := acmeStatePath(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Garbage state file simulates a DPAPI state synced from another machine.
+	if err := os.WriteFile(statePath, []byte("foreign-dpapi-state"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = loadCertManager(cfg); err == nil || !strings.Contains(err.Error(), "从机") {
+		t.Fatalf("foreign state without imported PEM = %v", err)
+	}
+
+	pair := testPair(t, 30)
+	certPath, keyPath := exportedCertificatePaths(cfg)
+	if err := os.WriteFile(certPath, pair.Certificate, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pair.PrivateKey, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := loadCertManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m == nil || !m.imported || m.active.Load() == nil {
+		t.Fatalf("secondary did not import certificate: %+v", m)
+	}
+}
