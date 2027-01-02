@@ -64,32 +64,65 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 			dlog("cleaned %d leftover upload temp file(s)", n)
 		}
 	}()
-	if err := validateProtocol(cfg); err != nil {
-		return err
-	}
 	srv := newServer(cfg)
 	done := make(chan struct{})
 	var listeners []boundHTTP
 	var manager *certManager
 	var err error
-	if cfg.Protocol == "https" || cfg.Protocol == "" && cfg.WebDAV {
-		manager, err = loadCertManager(cfg)
-		if err != nil {
-			dlog("TLS certificate setup failed: %v", err)
-			return fmt.Errorf("TLS certificate setup: %w", err)
+	prepareTLS := func() (bool, error) {
+		if err := validateProtocol(cfg); err != nil {
+			return false, err
 		}
-		if cfg.Protocol == "https" && manager == nil {
-			return fmt.Errorf("Webd.Protocol https requires a TLS certificate or ACME configuration")
-		}
-		if manager != nil && manager.active.Load() == nil {
-			if err = issueInitialCertificateStartup(manager); err != nil {
-				dlog("TLS certificate setup failed: %v", err)
-				return fmt.Errorf("TLS certificate setup: %w", err)
+		manager = nil
+		if cfg.Protocol == "https" || cfg.Protocol == "" && cfg.WebDAV {
+			m, e := loadCertManager(cfg)
+			if e != nil {
+				return false, fmt.Errorf("TLS certificate setup: %w", e)
+			}
+			if cfg.Protocol == "https" && m == nil {
+				return false, errors.New("Webd.Protocol https requires a TLS certificate or ACME configuration")
+			}
+			manager = m
+			if manager != nil && manager.active.Load() == nil {
+				return true, nil
 			}
 		}
-		if manager != nil {
-			go manager.watch(done)
+		return false, nil
+	}
+	reloadTLS := func() error {
+		cp := configDiskPath(cfg)
+		if cp == "" {
+			return errors.New("缺少配置文件路径")
 		}
+		raw, e := readConfigStable(cp)
+		if e != nil {
+			return e
+		}
+		fresh, e := loadConfigForReload(raw, cfg.cli)
+		if e != nil {
+			return e
+		}
+		fresh.Path = cfg.Path
+		fresh.configAbsPath = cp
+		*cfg = *fresh
+		srv.cfg = cfg
+		srv.live.Store(liveConfigFrom(cfg))
+		return nil
+	}
+	needIssue, tlsErr := prepareTLS()
+	if tlsErr != nil || needIssue {
+		if e := startupTLSFlow(cfg, srv, tlsErr, needIssue, reloadTLS, prepareTLS, func() error {
+			if manager == nil {
+				return errors.New("TLS 证书管理器未初始化")
+			}
+			return issueInitialCertificate(manager, nil)
+		}); e != nil {
+			dlog("TLS certificate setup failed: %v", e)
+			return fmt.Errorf("TLS certificate setup: %w", e)
+		}
+	}
+	if manager != nil {
+		go manager.watch(done)
 	}
 	add := func(addr string, handler http.Handler, idle time.Duration, tm *tls.Config) error {
 		ln, e := net.Listen("tcp", normalizeListen(addr))

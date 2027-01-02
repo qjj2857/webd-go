@@ -121,6 +121,7 @@ type drawItemStructTLS struct {
 var (
 	tlsGuiClass     = "WebdGoTLSConfigClass"
 	tlsGuiVersion   string
+	tlsConfigSaved  bool
 	tlsGuiWindow    uintptr
 	tlsGuiControls  = map[int]uintptr{}
 	tlsStatusText   string
@@ -637,5 +638,6 @@ func guiSaveTLSConfig() error {
 	if err := atomicConfigReplace(configPath, updated); err != nil {
 		return err
 	}
+	tlsConfigSaved = true
 	return nil
 }
