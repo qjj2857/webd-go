@@ -546,7 +546,7 @@ async function openAdminPanel() {
   dlg.appendChild(el('h3','dlg-title','管理概览'));
   const content = el('div','dlg-sub','正在读取管理数据…'); dlg.appendChild(content);
   const editTitle=el('h4','','账号与共享配置（JSON）');dlg.appendChild(editTitle);
-  const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。保存会备份 webd.conf.bak。仅 HTTPS 或服务器本机连接可保存。');dlg.appendChild(hint);
+  const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。version_days 使用共享 ID 或 root 作为键，数值单位为天，0 表示关闭。保存会备份 webd.conf.bak。仅 HTTPS 或服务器本机连接可保存。');dlg.appendChild(hint);
   const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
   const act = el('div','dlg-actions');
   const close = el('button','btn ghost','关闭');
@@ -584,7 +584,7 @@ async function openAdminPanel() {
       const j = await r.json().catch(()=>({}));
       if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
       window.adminConfigVersion=j.config_version;
-      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[]},null,2);
+      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],version_days:j.version_days||{}},null,2);
       content.className = 'admin-overview'; content.innerHTML = '';
       const addSection = (title, rows) => {
         const section = el('section','admin-section');
