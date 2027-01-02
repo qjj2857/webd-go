@@ -34,7 +34,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		perm, _, logged, failed := s.auth(r)
+		perm, user, logged, failed := s.auth(r)
 		if failed || (!logged && perm == 0 && len(s.liveCfg().users) > 0) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="webd-go WebDAV", charset="UTF-8"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -78,7 +78,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			}
 		}
 		requestDAV := *dav
-		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm}
+		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user}
 		if r.Method == "PUT" {
 			tracked := &trackedBody{ReadCloser: r.Body}
 			r = r.Clone(context.WithValue(r.Context(), uploadBodyKey{}, tracked))
@@ -97,9 +97,21 @@ func (s *Server) webDAVHandler() http.Handler {
 type secureDAVFS struct {
 	server *Server
 	perms  Perm
+	user   string
 }
 
 func (fs secureDAVFS) resolved(name string) (string, string, error) {
+	if len(fs.server.cfg.Shares) > 0 {
+		physical, sharePerm, ok := fs.server.resolveShare(fs.user, name)
+		if !ok || sharePerm&fs.perms != fs.perms {
+			return "", "", os.ErrPermission
+		}
+		rel, full, code := fs.server.resolve(physical, fs.perms)
+		if code != 0 {
+			return "", "", os.ErrPermission
+		}
+		return rel, full, nil
+	}
 	rel, full, code := fs.server.resolve(name, fs.perms)
 	if code != 0 {
 		return "", "", os.ErrPermission

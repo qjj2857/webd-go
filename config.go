@@ -74,9 +74,21 @@ func parsePerm(s string) Perm {
 }
 
 type User struct {
-	Name  string
-	Pass  string
-	Perms Perm
+	Name   string
+	Pass   string
+	Perms  Perm
+	Groups []string
+}
+
+type Share struct {
+	Name string
+	Root string
+}
+
+type Grant struct {
+	Share   string
+	Subject string
+	Perms   Perm
 }
 
 type Config struct {
@@ -88,6 +100,9 @@ type Config struct {
 	WebDAVTLSCert string
 	WebDAVTLSKey  string
 	Users         []User
+	Groups        map[string][]string
+	Shares        map[string]Share
+	Grants        []Grant
 	Guest         Perm // unauthenticated permissions, used as-is even when Users exist
 	Hide          bool
 	Debug         bool
@@ -224,6 +239,24 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			if len(toks) >= 4 {
 				cfg.Users = append(cfg.Users, User{Name: toks[2], Pass: toks[3], Perms: parsePerm(toks[1])})
 			}
+		case "webd.group":
+			if len(toks) >= 3 {
+				if cfg.Groups == nil {
+					cfg.Groups = map[string][]string{}
+				}
+				cfg.Groups[toks[1]] = append(cfg.Groups[toks[1]], toks[2:]...)
+			}
+		case "webd.share":
+			if len(toks) >= 4 {
+				if cfg.Shares == nil {
+					cfg.Shares = map[string]Share{}
+				}
+				cfg.Shares[toks[1]] = Share{Name: toks[2], Root: toks[3]}
+			}
+		case "webd.grant":
+			if len(toks) >= 4 {
+				cfg.Grants = append(cfg.Grants, Grant{Share: toks[1], Subject: toks[2], Perms: parsePerm(toks[3])})
+			}
 		case "webd.guest":
 			if len(toks) > 1 {
 				cfg.Guest = parsePerm(toks[1])
@@ -286,8 +319,10 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func loadConfig() (*Config, error) {
 	cfg := &Config{
-		Guest: PermR | PermL,
-		Bans:  map[string]int64{},
+		Guest:  PermR | PermL,
+		Bans:   map[string]int64{},
+		Groups: map[string][]string{},
+		Shares: map[string]Share{},
 	}
 	fs := flag.NewFlagSet("webd-go", flag.ContinueOnError)
 	var confPath, root, guest, browser string
@@ -423,8 +458,10 @@ func loadConfig() (*Config, error) {
 // restart-only settings are ignored by the reload anyway.
 func loadConfigForReload(data []byte, ov cliOverrides) (*Config, error) {
 	cfg := &Config{
-		Guest: PermR | PermL,
-		Bans:  map[string]int64{},
+		Guest:  PermR | PermL,
+		Bans:   map[string]int64{},
+		Groups: map[string][]string{},
+		Shares: map[string]Share{},
 	}
 	if err := loadConfigReader(cfg, bytes.NewReader(data)); err != nil {
 		return nil, err
