@@ -234,6 +234,11 @@ a.nm{display:block}
 .dialog.editor{width:min(1020px,96vw); height:88vh; padding:0; overflow:hidden}
 .dlg-title{font-size:17px; font-weight:750; margin:0 0 4px}
 .dlg-sub{color:var(--muted); font-size:13px; margin:0 0 16px; word-break:break-all}
+.admin-overview{display:grid;grid-template-columns:1fr 1fr;gap:12px;max-height:min(55vh,520px);overflow:auto;margin:14px 0}
+.admin-section{min-width:0;border:1px solid var(--line);border-radius:8px;padding:12px;background:var(--card2)}
+.admin-section h4{font-size:13px;margin:0 0 8px;color:var(--text)}
+.admin-row,.admin-empty{padding:7px 0;border-top:1px solid var(--line);font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+@media(max-width:560px){.admin-overview{grid-template-columns:1fr;max-height:55vh}}
 .field{margin-bottom:14px}
 .field label{display:block; font-size:12.5px; font-weight:600; color:var(--muted); margin-bottom:6px}
 .input{
@@ -534,6 +539,51 @@ function unsavedDialog() {
 }
 
 /* ---------- auth UI ---------- */
+async function openAdminPanel() {
+  const dlg = el('div','dialog');
+  dlg.appendChild(el('h3','dlg-title','管理概览'));
+  const content = el('div','dlg-sub','正在读取管理数据…'); dlg.appendChild(content);
+  const act = el('div','dlg-actions');
+  const close = el('button','btn ghost','关闭');
+  const reload = el('button','btn primary','重载配置');
+  act.append(close, reload); dlg.appendChild(act);
+  const ref = openDialog(dlg);
+  close.onclick = () => ref.close();
+  reload.onclick = async () => {
+    reload.disabled = true;
+    try {
+      const r = await fetch('/api/admin/reload', {method:'POST'});
+      const j = await r.json().catch(()=>({}));
+      if (!r.ok) throw new Error(j.error || '重载失败');
+      toast('配置已重载', 'ok');
+      await load();
+    } catch (e) { toast(e.message || '重载失败', 'err'); }
+    finally { reload.disabled = false; }
+  };
+  async function load() {
+    try {
+      const r = await fetch('/api/admin/overview', {cache:'no-store'});
+      const j = await r.json().catch(()=>({}));
+      if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
+      content.className = 'admin-overview'; content.innerHTML = '';
+      const addSection = (title, rows) => {
+        const section = el('section','admin-section');
+        section.appendChild(el('h4','',title));
+        const list = el('div','admin-rows');
+        if (!rows.length) list.appendChild(el('div','admin-empty','暂无数据'));
+        for (const row of rows) list.appendChild(el('div','admin-row',row));
+        section.appendChild(list); content.appendChild(section);
+      };
+      addSection(`用户（${j.users.length}）`, j.users.map(u => `${u.name} · ${u.perms || '无权限'}${u.groups?.length ? ' · ' + u.groups.join(', ') : ''}`));
+      addSection(`用户组（${j.groups.length}）`, j.groups);
+      addSection(`共享目录（${j.shares.length}）`, j.shares.map(s => `${s.name || s.id} · ${s.root}`));
+      addSection('服务', [`WebDAV：${j.webdav ? j.webdav_listen.join(', ') : '未启用'}`, `管理员：${j.admins.join(', ') || '未配置'}`]);
+    } catch (e) {
+      content.className = 'dlg-err'; content.textContent = e.message || '读取管理数据失败';
+    }
+  }
+  await load();
+}
 function updateAuthUI() {
   const area = $('authArea'); area.innerHTML = '';
   if (state.logged) {
@@ -541,6 +591,9 @@ function updateAuthUI() {
     const av = el('div','avatar', (state.user || '?').slice(0,1)); av.title = state.user;
     chip.appendChild(av);
     chip.appendChild(el('span','name', state.user));
+    const admin = el('button'); admin.title = '管理后台'; admin.className = 'icon-btn'; admin.textContent = '管理';
+    admin.onclick = openAdminPanel;
+    chip.appendChild(admin);
     const out = el('button'); out.title = '退出登录'; out.innerHTML = SVG.logout;
     out.onclick = async () => {
       await fetch('/api/logout', {method:'POST'});
