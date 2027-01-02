@@ -992,6 +992,10 @@ func (idx *searchIndex) queryScopes(q searchQuery, scopes []searchScope, user st
 		searchScope
 		id int32
 	}
+	var shareFolders map[string]string
+	if idx.srv != nil {
+		shareFolders = idx.srv.shareFolders(user)
+	}
 	active := make([]activeScope, 0, len(scopes))
 	for _, sc := range scopes {
 		id, ok := idx.dirs[idx.dirKey(sc.rel)]
@@ -1182,7 +1186,11 @@ func (idx *searchIndex) queryScopes(q searchQuery, scopes []searchScope, user st
 				nodeRel := idx.relOfNodeLocked(id)
 				vpath := "/" + nodeRel
 				if sc.shareID != "" {
-					vpath = shareVirtualPath(sc.shareID, sc.shareRoot, nodeRel)
+					folder := shareFolders[sc.shareID]
+					if folder == "" {
+						folder = sc.shareID
+					}
+					vpath = shareVirtualPath(folder, sc.shareRoot, nodeRel)
 					if vpath == "" {
 						continue
 					}
@@ -1221,7 +1229,11 @@ func (idx *searchIndex) queryScopes(q searchQuery, scopes []searchScope, user st
 			sc := active[h.scope]
 			vpath := "/" + nodeRel
 			if sc.shareID != "" {
-				vpath = shareVirtualPath(sc.shareID, sc.shareRoot, nodeRel)
+				folder := shareFolders[sc.shareID]
+				if folder == "" {
+					folder = sc.shareID
+				}
+				vpath = shareVirtualPath(folder, sc.shareRoot, nodeRel)
 				if vpath == "" {
 					continue
 				}

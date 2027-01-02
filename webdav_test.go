@@ -83,11 +83,14 @@ func TestWebDAVShareRootAndIsolation(t *testing.T) {
 	rootFS := secureDAVFS{server: s, perms: PermR | PermL | PermU | PermM, user: "alice"}
 	rootFile := &davVirtualRoot{fs: rootFS}
 	rootEntries, rootErr := rootFile.Readdir(0)
-	if rootErr != nil || len(rootEntries) != 1 || rootEntries[0].Name() != "eng" {
+	if rootErr != nil || len(rootEntries) != 1 || rootEntries[0].Name() != "Engineering" {
 		t.Fatalf("virtual root entries=%v err=%v", rootEntries, rootErr)
 	}
+	if _, _, err := rootFS.resolved("/Engineering"); err != nil {
+		t.Fatalf("virtual share display-name Stat: %v", err)
+	}
 	if _, _, err := rootFS.resolved("/eng"); err != nil {
-		t.Fatalf("virtual share Stat: %v", err)
+		t.Fatalf("virtual share ID Stat: %v", err)
 	}
 	opened, err := rootFS.OpenFile(context.Background(), "/eng", os.O_RDONLY, 0)
 	if err != nil {
@@ -102,10 +105,10 @@ func TestWebDAVShareRootAndIsolation(t *testing.T) {
 		h.ServeHTTP(w, req)
 		return w
 	}
-	if w := request("PROPFIND", "/", "alice"); w.Code != 207 || !strings.Contains(w.Body.String(), "/eng/") {
+	if w := request("PROPFIND", "/", "alice"); w.Code != 207 || !strings.Contains(w.Body.String(), "/Engineering/") || strings.Contains(w.Body.String(), "/eng/") {
 		t.Fatalf("authorized root listing: %d %s", w.Code, w.Body.String())
 	}
-	if w := request("PROPFIND", "/", "bob"); w.Code != 207 || strings.Contains(w.Body.String(), "/eng/") {
+	if w := request("PROPFIND", "/", "bob"); w.Code != 207 || strings.Contains(w.Body.String(), "/Engineering/") || strings.Contains(w.Body.String(), "/eng/") {
 		t.Fatalf("unauthorized root listing leaked share: %d %s", w.Code, w.Body.String())
 	}
 	if w := request("GET", "/eng/private.txt", "bob"); w.Code == 200 {

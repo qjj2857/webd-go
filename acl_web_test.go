@@ -161,7 +161,7 @@ func TestACLWebListAndDownloadVirtualPaths(t *testing.T) {
 		t.Fatalf("alice root list = %d %s", w.Code, w.Body.String())
 	}
 	lr := aclDecodeList(t, w)
-	if lr.Path != "/" || strings.Join(aclEntryNames(lr.Entries), ",") != "eng,priv,pub" {
+	if lr.Path != "/" || strings.Join(aclEntryNames(lr.Entries), ",") != "Engineering,Private,Public" {
 		t.Fatalf("alice root list = %+v", lr)
 	}
 	if lr.Perms != (PermR | PermL | PermU | PermM | PermS).String() {
@@ -419,7 +419,7 @@ func TestACLWebSearchScopesAndVirtualPaths(t *testing.T) {
 		t.Fatalf("search report = %d %s", w.Code, w.Body.String())
 	}
 	sr := aclDecodeSearch(t, w)
-	if sr.Total != 1 || len(sr.Results) != 1 || sr.Results[0].Path != "/eng/docs/report.txt" {
+	if sr.Total != 1 || len(sr.Results) != 1 || sr.Results[0].Path != "/Engineering/docs/report.txt" {
 		t.Fatalf("search report = %+v", sr)
 	}
 
@@ -434,12 +434,12 @@ func TestACLWebSearchScopesAndVirtualPaths(t *testing.T) {
 	for _, r := range sr.Results {
 		gotPaths[r.Path] = true
 	}
-	for _, want := range []string{"/eng/docs/report.txt", "/eng/root.txt", "/pub/pub.txt", "/priv/priv.txt", "/eng/docs/.hidden-eng.txt"} {
+	for _, want := range []string{"/Engineering/docs/report.txt", "/Engineering/root.txt", "/Public/pub.txt", "/Private/priv.txt", "/Engineering/docs/.hidden-eng.txt"} {
 		if !gotPaths[want] {
 			t.Fatalf("search missing %s in %v", want, gotPaths)
 		}
 	}
-	if gotPaths["/pub/.hidden-pub.txt"] {
+	if gotPaths["/Public/.hidden-pub.txt"] {
 		t.Fatalf("search leaked pub hidden file: %v", gotPaths)
 	}
 	for p := range gotPaths {
@@ -453,7 +453,7 @@ func TestACLWebSearchScopesAndVirtualPaths(t *testing.T) {
 		t.Fatalf("search scoped pub = %d %s", w.Code, w.Body.String())
 	}
 	sr = aclDecodeSearch(t, w)
-	if sr.Path != "/pub/" || sr.Perms != (PermR|PermL).String() || sr.Total != 1 || sr.Results[0].Path != "/pub/pub.txt" {
+	if sr.Path != "/pub/" || sr.Perms != (PermR|PermL).String() || sr.Total != 1 || sr.Results[0].Path != "/Public/pub.txt" {
 		t.Fatalf("search scoped pub = %+v", sr)
 	}
 

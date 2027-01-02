@@ -50,6 +50,61 @@ func (s *Server) sharePermission(user, shareID string) (Perm, bool) {
 	return perms, perms != 0
 }
 
+func validShareFolderName(id string, sh Share) string {
+	name := strings.TrimSpace(sh.Name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\r\n\x00") {
+		return id
+	}
+	return name
+}
+
+// buildShareFolders chooses the folder names visible to one user. A share's
+// display name is used only when it cannot collide with another authorized
+// share's ID or folder name; otherwise the unambiguous share ID is kept.
+func buildShareFolders(shares map[string]Share, ids []string) map[string]string {
+	folders := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return folders
+	}
+	reservedIDs := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		reservedIDs[id] = true
+	}
+	for _, id := range ids {
+		folder := validShareFolderName(id, shares[id])
+		if folder != id && reservedIDs[folder] {
+			folder = id
+		}
+		folders[id] = folder
+	}
+	counts := make(map[string]int, len(ids))
+	for _, id := range ids {
+		counts[folders[id]]++
+	}
+	for _, id := range ids {
+		if counts[folders[id]] > 1 {
+			folders[id] = id
+		}
+	}
+	return folders
+}
+
+// shareFolders returns the display folder name for every share authorized to
+// user. Direct share-ID URLs remain accepted for compatibility.
+func (s *Server) shareFolders(user string) map[string]string {
+	live := s.live.Load()
+	if live == nil || len(live.shares) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(live.shares))
+	for id := range live.shares {
+		if p, ok := s.sharePermission(user, id); ok && p != 0 {
+			ids = append(ids, id)
+		}
+	}
+	return buildShareFolders(live.shares, ids)
+}
+
 // normalizeVirtualPath validates a web/WebDAV virtual path and returns it
 // cleaned, slash separated and without a leading slash. The empty string is
 // the virtual root.
@@ -76,14 +131,29 @@ func (s *Server) resolveShareInfo(user, virtual string) (shareID, rest, rootRel,
 	if !valid || clean == "" {
 		return "", "", "", "", 0, false
 	}
-	shareID, rest, _ = strings.Cut(clean, "/")
+	first, rest, _ := strings.Cut(clean, "/")
+	shareID = first
 	share, ok := live.shares[shareID]
-	if !ok {
-		return "", "", "", "", 0, false
-	}
 	perms, allowed := s.sharePermission(user, shareID)
-	if !allowed {
-		return "", "", "", "", 0, false
+	if !ok || !allowed {
+		shareID = ""
+		for id, folder := range s.shareFolders(user) {
+			if folder == first {
+				shareID = id
+				break
+			}
+		}
+		if shareID == "" {
+			return "", "", "", "", 0, false
+		}
+		share, ok = live.shares[shareID]
+		if !ok {
+			return "", "", "", "", 0, false
+		}
+		perms, allowed = s.sharePermission(user, shareID)
+		if !allowed {
+			return "", "", "", "", 0, false
+		}
 	}
 	physicalRoot := share.Root
 	if !filepath.IsAbs(physicalRoot) {

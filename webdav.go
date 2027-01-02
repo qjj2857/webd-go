@@ -308,6 +308,13 @@ type davFileInfo struct {
 	dir  bool
 }
 
+type davNamedFileInfo struct {
+	os.FileInfo
+	name string
+}
+
+func (i davNamedFileInfo) Name() string { return i.name }
+
 func (i davFileInfo) Name() string { return i.name }
 func (i davFileInfo) Size() int64  { return 0 }
 func (i davFileInfo) Mode() os.FileMode {
@@ -362,12 +369,16 @@ func (f *davVirtualRoot) Readdir(count int) ([]os.FileInfo, error) {
 			f.items = append(f.items, davFileInfo{name: e.Name, dir: true})
 		}
 		if !f.users {
+			folders := f.fs.server.shareFolders(f.fs.user)
 			for id := range live.shares {
 				if live.privateRoute(id) != "" {
 					continue
 				}
 				if p, ok := f.fs.server.sharePermission(f.fs.user, id); ok && p.Has(PermL) && f.fs.perms.Has(PermL) {
-					name := id
+					name := folders[id]
+					if name == "" {
+						name = id
+					}
 					f.items = append(f.items, davFileInfo{name: name, dir: true})
 				}
 			}
@@ -403,6 +414,13 @@ func (f *davReadDirFile) Close() error {
 		f.unlock()
 	}
 	return e
+}
+func (f *davReadDirFile) Stat() (os.FileInfo, error) {
+	st, err := f.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return f.fs.virtualFileInfo(f.virtual, st), nil
 }
 func (f *davReadDirFile) Readdir(count int) ([]os.FileInfo, error) {
 	live := f.fs.server.liveCfg()
@@ -636,7 +654,24 @@ func (fs secureDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error
 	if err != nil {
 		return nil, err
 	}
-	return os.Stat(full)
+	st, err := os.Stat(full)
+	if err != nil {
+		return nil, err
+	}
+	return fs.virtualFileInfo(name, st), nil
+}
+
+func (fs secureDAVFS) virtualFileInfo(name string, st os.FileInfo) os.FileInfo {
+	if st == nil {
+		return nil
+	}
+	if up, code := fs.server.resolveUserPathInfo(fs.user, name, fs.perms); code == 0 && up.shareID != "" && !strings.HasPrefix(up.shareID, "private:") && up.shareRel == "" {
+		base := path.Base(path.Clean("/" + name))
+		if base != "" && base != "/" && base != "." {
+			return davNamedFileInfo{FileInfo: st, name: base}
+		}
+	}
+	return st
 }
 
 func webDAVTLSFiles(cfg *Config) (cert, key string) {

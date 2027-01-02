@@ -68,8 +68,12 @@ Webd.User rlumSD admin yourpassword
 
 # 可选：启用虚拟共享与用户组 ACL。未配置 Webd.Share 时保持旧的单根目录权限行为。
 # Webd.Group <组名> <用户名> [更多用户名...]
-# Webd.Share <稳定ID> <显示名称> <共享根相对路径>
+# Webd.Share <稳定ID> <用户可见显示名> <共享根相对路径>
 # Webd.Grant <共享ID> <用户名或@组名> <权限>
+# 网页/WebDAV 根目录显示“显示名称”，后台仍以稳定 ID 区分共享。
+# 不同共享可以配置相同的显示名称，例如两个共享都叫“电影”，
+# 每个用户只会看到自己获授权的那个；若同一用户同时获授权多个同名共享，
+# 系统会自动回退显示稳定 ID，避免文件夹冲突。
 # Webd.Group engineering alice bob
 # Webd.Share eng "技术部" "部门/技术部"
 # Webd.Share public "公共资料" "公共资料"

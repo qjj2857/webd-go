@@ -869,6 +869,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			entries := append([]listEntry{}, live.privateEntries(user, false)...)
+			folders := s.shareFolders(user)
 			for id := range liveShares {
 				if live.privateRoute(id) != "" {
 					continue
@@ -877,7 +878,11 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 				if !ok || !p.Has(PermL) || !perm.Has(PermL) {
 					continue
 				}
-				entries = append(entries, listEntry{Name: id, Dir: true})
+				name := folders[id]
+				if name == "" {
+					name = id
+				}
+				entries = append(entries, listEntry{Name: name, Dir: true})
 			}
 			sort.Slice(entries, func(i, j int) bool { return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name) })
 			writeJSON(w, 200, map[string]any{"path": "/", "perms": s.effectivePerm(user, perm).String(), "user": user, "logged": logged, "is_admin": live.isAdmin(user), "entries": entries})
@@ -913,6 +918,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			entries = append(entries, e)
 			virtualNames[e.Name] = true
 		}
+		folders := s.shareFolders(user)
 		for id := range liveShares {
 			if live.privateRoute(id) != "" {
 				continue
@@ -921,8 +927,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			if !ok || !p.Has(PermL) || !perm.Has(PermL) {
 				continue
 			}
-			entries = append(entries, listEntry{Name: id, Dir: true})
-			virtualNames[id] = true
+			name := folders[id]
+			if name == "" {
+				name = id
+			}
+			entries = append(entries, listEntry{Name: name, Dir: true})
+			virtualNames[name] = true
 		}
 	}
 	for _, de := range des {
