@@ -71,6 +71,7 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 	if cfg.Protocol == "https" || cfg.Protocol == "" && cfg.WebDAV {
 		manager, err = newCertManager(cfg)
 		if err != nil {
+			dlog("TLS certificate setup failed: %v", err)
 			return fmt.Errorf("TLS certificate setup: %w", err)
 		}
 		if cfg.Protocol == "https" && manager == nil {

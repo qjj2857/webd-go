@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/mail"
@@ -204,7 +205,7 @@ func obtainAliyunCertificate(m *certManager) (*certificate.Resource, error) {
 	}
 	provider, err := alidns.NewDNSProviderConfig(dns)
 	if err != nil {
-		return nil, errors.New("AliDNS setup failed")
+		return nil, fmt.Errorf("AliDNS setup failed: %w", err)
 	}
 	if len(m.state.AccountKey) == 0 {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -232,12 +233,12 @@ func obtainAliyunCertificate(m *certManager) (*certificate.Resource, error) {
 	}
 	client, err := lego.NewClient(opts)
 	if err != nil {
-		return nil, errors.New("ACME client setup failed")
+		return nil, fmt.Errorf("ACME client setup failed: %w", err)
 	}
 	if user.reg == nil {
 		user.reg, err = client.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: cfg.ACMEAgree})
 		if err != nil {
-			return nil, errors.New("ACME registration failed")
+			return nil, fmt.Errorf("ACME registration failed: %w", err)
 		}
 		next := m.state
 		next.Registration = user.reg
@@ -246,11 +247,11 @@ func obtainAliyunCertificate(m *certManager) (*certificate.Resource, error) {
 		}
 	}
 	if err = client.Challenge.SetDNS01Provider(provider); err != nil {
-		return nil, errors.New("DNS challenge setup failed")
+		return nil, fmt.Errorf("DNS challenge setup failed: %w", err)
 	}
 	result, err := client.Certificate.Obtain(certificate.ObtainRequest{Domains: cfg.ACMEDomains, Bundle: true})
 	if err != nil {
-		return nil, errors.New("ACME DNS-01 issuance failed")
+		return nil, fmt.Errorf("ACME DNS-01 issuance failed: %w", err)
 	}
 	return result, nil
 }
