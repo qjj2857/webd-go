@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 	unicode16 "unicode/utf16"
+	"unicode/utf8"
 )
 
 type fileVersion struct {
@@ -78,7 +80,66 @@ func decodeVersionComponent(v string) (string, error) {
 	}
 	return b.String(), nil
 }
-func versionName(v fileVersion) string {
+func versionName(v fileVersion) string { return formatVersionName(v, runtime.GOOS == "windows", false) }
+
+// Keep escapes and directory separators intact, including at the cut points.
+func compactVersionText(encoded string, budget int, windows bool) string {
+	if budget <= 0 {
+		return ""
+	}
+	if versionUnits(encoded, windows) <= budget {
+		return encoded
+	}
+	if budget < 4 {
+		return ""
+	}
+	left, right := 0, len(encoded)
+	budget -= 3
+	for budget > 0 && left < right {
+		prefix := left <= len(encoded)-right
+		var size int
+		if prefix {
+			_, size = utf8.DecodeRuneInString(encoded[left:right])
+			if encoded[left] == '%' {
+				size = 3
+			} else if encoded[left] == '_' {
+				size = 2
+			}
+		} else {
+			_, size = utf8.DecodeLastRuneInString(encoded[left:right])
+			if right-left >= 3 && encoded[right-3] == '%' {
+				size = 3
+			} else if encoded[right-1] == '_' {
+				size = 2
+			}
+		}
+		if size > right-left {
+			break
+		}
+		start := left
+		if !prefix {
+			start = right - size
+		}
+		units := versionUnits(encoded[start:start+size], windows)
+		if units > budget {
+			break
+		}
+		budget -= units
+		if prefix {
+			left += size
+		} else {
+			right -= size
+		}
+	}
+	return encoded[:left] + "..." + encoded[right:]
+}
+func versionUnits(s string, windows bool) int {
+	if windows {
+		return len(unicode16.Encode([]rune(s)))
+	}
+	return len(s)
+}
+func formatVersionName(v fileVersion, windows, legacy bool) string {
 	stamp := v.Modified.UTC().Format("20060102T150405.000000000Z")
 	clean := strings.TrimPrefix(filepath.ToSlash(v.Path), "/")
 	parts := strings.Split(clean, "/")
@@ -86,7 +147,18 @@ func versionName(v fileVersion) string {
 		parts[i] = encodeVersionComponent(parts[i])
 	}
 	clean = strings.Join(parts, "__")
-	if len(unicode16.Encode([]rune(clean))) > 140 {
+	// Reserve the full timestamp, source, ID, separators and metadata suffix.
+	budget := 255 - len(stamp+versionSource(v.Source)+v.ID+"______.json")
+	if !legacy && versionUnits(clean, windows) > budget {
+		sum := sha256.Sum256([]byte(v.Path))
+		marker := "path-" + hex.EncodeToString(sum[:12]) + "__"
+		leaf := compactVersionText(parts[len(parts)-1], budget-len(marker), windows)
+		dirs := compactVersionText(strings.Join(parts[:len(parts)-1], "__"), budget-len(marker)-versionUnits(leaf, windows)-2, windows)
+		if dirs != "" {
+			dirs += "__"
+		}
+		clean = dirs + marker + leaf
+	} else if legacy && len(unicode16.Encode([]rune(clean))) > 140 {
 		sum := sha256.Sum256([]byte(v.Path))
 		runes := []rune(clean)
 		var prefix strings.Builder
@@ -108,6 +180,16 @@ func versionName(v fileVersion) string {
 		clean = "root"
 	}
 	return stamp + "__" + versionSource(v.Source) + "__" + clean + "__" + v.ID
+}
+func matchesVersionName(v fileVersion, name string) bool {
+	if v.Name != name || len(v.ID) != 32 || versionSource(v.Source) != v.Source {
+		return false
+	}
+	if _, err := hex.DecodeString(v.ID); err != nil {
+		return false
+	}
+	// Accept snapshots moved between NTFS and Unix and the old prefix-only layout.
+	return name == versionName(v) || name == formatVersionName(v, runtime.GOOS != "windows", false) || name == formatVersionName(v, true, true)
 }
 func parseVersionName(name string) (time.Time, string, string, string, bool) {
 	first := strings.Index(name, "__")
@@ -248,8 +330,7 @@ func (s *Server) listVersions(user, virtual string, base Perm) ([]fileVersion, e
 			v.Name = e.Name()
 			v.Source = "web"
 		} else {
-			stamp, source, pathValue, id, ok := parseVersionName(e.Name())
-			if !ok || v.Name != e.Name() || v.ID != id || v.Source != source || stamp.UnixNano() != v.Modified.UnixNano() || (v.Path != pathValue && versionName(v) != e.Name()) {
+			if !matchesVersionName(v, e.Name()) {
 				continue
 			}
 		}
@@ -307,8 +388,7 @@ func (s *Server) pruneVersions() {
 			return nil
 		}
 		if v.Name != "" {
-			stamp, source, p, id, ok := parseVersionName(d.Name())
-			if !ok || v.Name != d.Name() || stamp.UnixNano() != v.Modified.UnixNano() || source != v.Source || id != v.ID || (p != v.Path && versionName(v) != d.Name()) {
+			if !matchesVersionName(v, d.Name()) {
 				return nil
 			}
 		} else if d.Name() != v.ID {
@@ -326,7 +406,7 @@ func (s *Server) pruneVersions() {
 			}
 		}
 		days := s.liveCfg().versionDays[policyKey]
-		if days <= 0 || now.Sub(v.Created) > time.Duration(days)*24*time.Hour {
+		if days > 0 && now.Sub(v.Created) > time.Duration(days)*24*time.Hour {
 			_ = os.Remove(path)
 			_ = os.Remove(path + ".json")
 		}

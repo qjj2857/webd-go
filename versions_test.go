@@ -159,10 +159,10 @@ func TestVersionLongFilenameBoundedAndSidecarRetainsPath(t *testing.T) {
 	now := time.Now().UTC()
 	meta := fileVersion{ID: "0123456789abcdef0123456789abcdef", Path: path, Modified: now, Created: now, Source: "webdav"}
 	name := versionName(meta)
-	if len([]rune(name)) > 240 {
+	if versionUnits(name+".json", true) > 255 || !strings.Contains(name, ".docx__") {
 		t.Fatalf("filename too long: %d", len([]rune(name)))
 	}
-	if !strings.Contains(name, "__path-") {
+	if !strings.Contains(name, "path-") {
 		t.Fatalf("expected readable truncation marker: %s", name)
 	}
 	_, src, _, id, ok := parseVersionName(name)

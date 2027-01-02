@@ -135,6 +135,12 @@ Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/
 .\scripts\WebDAV.ps1 Disconnect -Drive W -Server dav.example.com -Port 9213
 ```
 
+### 可读的历史版本文件名
+
+按共享设置 `Webd.VersionDays docs 30`；没有配置共享时用 `Webd.VersionDays root 30`。网页选中一个普通文件，点“版本历史”可查看和恢复。设为 0 或删除策略会暂停归档和过期清理，不删除已有记录；重新启用时按快照创建时间计算期限。
+
+例如 `20270102T091807.123456789Z__webdav__docs__研发 部__最终版.xlsx__<ID>` 表示 WebDAV 操作触发了归档，时间为旧文件最后修改时间（UTC），虚拟路径为 `/docs/研发 部/最终版.xlsx`；网页操作标记为 `web`。双下划线分隔路径，原下划线、百分号等用 %HH 转义。文件名过长时先缩短目录中间部分，保留文件名及扩展名，并以 `path-摘要` 标识；文件名本身过长才缩短其中间部分。完整路径和快照时间见同名 .json，手工恢复时请复制内容文件并改回原名。
+
 ### 私人空间（默认关闭）
 
 启用前请先限制 SMB/NTFS 对共享根下 `.webd-private` 的访问，只允许服务账号和受信任的系统管理员直接访问。**网页和 WebDAV 的权限不能约束 SMB**，目录名哈希也不是加密。确认根目录没有与虚拟入口同名的目录或共享后，在配置中设置 `Webd.Private true`，也可在管理编辑器中设置 `"private": true`。
