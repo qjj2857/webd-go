@@ -50,28 +50,40 @@ func (s *Server) sharePermission(user, shareID string) (Perm, bool) {
 	return perms, perms != 0
 }
 
-func (s *Server) resolveShare(user, virtual string) (string, Perm, bool) {
-	live := s.live.Load()
-	if live == nil {
-		return "", 0, false
-	}
-	for _, part := range strings.Split(strings.ReplaceAll(virtual, "\\", "/"), "/") {
+// normalizeVirtualPath validates a web/WebDAV virtual path and returns it
+// cleaned, slash separated and without a leading slash. The empty string is
+// the virtual root.
+func normalizeVirtualPath(virtual string) (string, bool) {
+	v := strings.ReplaceAll(virtual, "\\", "/")
+	for _, part := range strings.Split(v, "/") {
 		if part == ".." {
-			return "", 0, false
+			return "", false
 		}
 	}
-	clean := strings.Trim(path.Clean("/"+strings.TrimPrefix(virtual, "/")), "/")
-	if clean == "" || clean == "." {
-		return "", 0, false
+	clean := strings.Trim(path.Clean("/"+strings.TrimPrefix(v, "/")), "/")
+	if clean == "." {
+		clean = ""
 	}
-	shareID, rest, found := strings.Cut(clean, "/")
+	return clean, true
+}
+
+func (s *Server) resolveShareInfo(user, virtual string) (shareID, rest, rootRel, physical string, perms Perm, ok bool) {
+	live := s.live.Load()
+	if live == nil {
+		return "", "", "", "", 0, false
+	}
+	clean, valid := normalizeVirtualPath(virtual)
+	if !valid || clean == "" {
+		return "", "", "", "", 0, false
+	}
+	shareID, rest, _ = strings.Cut(clean, "/")
 	share, ok := live.shares[shareID]
 	if !ok {
-		return "", 0, false
+		return "", "", "", "", 0, false
 	}
 	perms, allowed := s.sharePermission(user, shareID)
 	if !allowed {
-		return "", 0, false
+		return "", "", "", "", 0, false
 	}
 	physicalRoot := share.Root
 	if !filepath.IsAbs(physicalRoot) {
@@ -79,31 +91,107 @@ func (s *Server) resolveShare(user, virtual string) (string, Perm, bool) {
 	}
 	relRoot, err := filepath.Rel(s.root, physicalRoot)
 	if err != nil || relRoot == ".." || strings.HasPrefix(relRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relRoot) {
-		return "", 0, false
+		return "", "", "", "", 0, false
 	}
-	physical := filepath.ToSlash(relRoot)
-	if found && rest != "" {
-		physical = path.Join(physical, rest)
+	rootRel = filepath.ToSlash(relRoot)
+	if rootRel == "." {
+		rootRel = ""
 	}
-	return physical, perms, true
+	physical = rootRel
+	if rest != "" {
+		if physical == "" {
+			physical = rest
+		} else {
+			physical = path.Join(physical, rest)
+		}
+	}
+	return shareID, rest, rootRel, physical, perms, true
+}
+
+func (s *Server) resolveShare(user, virtual string) (string, Perm, bool) {
+	_, _, _, physical, perms, ok := s.resolveShareInfo(user, virtual)
+	return physical, perms, ok
+}
+
+type userPath struct {
+	rel       string // physical path relative to the server root (slash separated)
+	full      string // absolute physical path
+	virtual   string // cleaned virtual path without leading slash ("" for root)
+	shareID   string // non-empty when shared mode resolved a share
+	shareRoot string // physical relative path of the share root ("" for server root)
+	shareRel  string // path within the share (same as rel in non-shared mode)
+	perms     Perm   // base permissions intersected with the share grant
+}
+
+// realWithinShare reports whether full resolves (following symlinks/junctions)
+// inside the configured share root. It also verifies the target stays inside
+// the server root.
+func (s *Server) realWithinShare(shareRootRel, full string) bool {
+	rr, ok := realRel(s.rootReal, full)
+	if !ok {
+		return false
+	}
+	if shareRootRel == "" {
+		return true
+	}
+	rootFull := filepath.Join(s.root, filepath.FromSlash(shareRootRel))
+	rroot, ok := realRel(s.rootReal, rootFull)
+	if !ok {
+		return false
+	}
+	if rr == "." {
+		rr = ""
+	}
+	if rroot == "." {
+		rroot = ""
+	}
+	if rroot == "" {
+		return true
+	}
+	return rr == rroot || strings.HasPrefix(rr, rroot+"/")
+}
+
+func (s *Server) resolveUserPathInfo(user, virtual string, base Perm) (p userPath, code int) {
+	live := s.live.Load()
+	if live == nil || len(live.shares) == 0 {
+		rel, full, code := s.resolve(virtual, base)
+		p = userPath{rel: rel, full: full, virtual: rel, shareRel: rel, perms: base}
+		return p, code
+	}
+	if _, valid := normalizeVirtualPath(virtual); !valid {
+		return userPath{}, 400
+	}
+	shareID, rest, rootRel, physical, sharePerm, ok := s.resolveShareInfo(user, virtual)
+	if !ok {
+		return userPath{}, 404
+	}
+	perms := base & sharePerm
+	if perms == 0 {
+		return userPath{}, 403
+	}
+	rel, full, code := s.resolve("/"+physical, perms)
+	if code != 0 {
+		return userPath{}, code
+	}
+	if !s.realWithinShare(rootRel, full) {
+		return userPath{}, 404
+	}
+	clean, _ := normalizeVirtualPath(virtual)
+	p = userPath{
+		rel:       rel,
+		full:      full,
+		virtual:   clean,
+		shareID:   shareID,
+		shareRoot: rootRel,
+		shareRel:  rest,
+		perms:     perms,
+	}
+	return p, 0
 }
 
 func (s *Server) resolveUserPath(user, virtual string, base Perm) (rel string, full string, perms Perm, code int) {
-	live := s.live.Load()
-	if live == nil || len(live.shares) == 0 {
-		rel, full, code = s.resolve(virtual, base)
-		return rel, full, base, code
-	}
-	physical, sharePerm, ok := s.resolveShare(user, virtual)
-	if !ok {
-		return "", "", 0, 404
-	}
-	perms = base & sharePerm
-	if perms == 0 {
-		return "", "", 0, 403
-	}
-	rel, full, code = s.resolve("/"+physical, perms)
-	return rel, full, perms, code
+	p, code := s.resolveUserPathInfo(user, virtual, base)
+	return p.rel, p.full, p.perms, code
 }
 
 func (s *Server) effectivePerm(user string, base Perm) Perm {

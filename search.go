@@ -83,6 +83,16 @@ type searchQuery struct {
 	limit    int
 }
 
+// searchScope describes one physical directory tree that a search request may
+// see. In shared mode shareID/shareRoot map physical index nodes back to their
+// virtual /shareID/... paths and perms carries the permissions for that share.
+type searchScope struct {
+	rel       string
+	shareID   string
+	shareRoot string
+	perms     Perm
+}
+
 type scanJob struct {
 	rel string
 	id  int32
@@ -946,16 +956,54 @@ func (idx *searchIndex) validate(busy bool) {
 	}
 }
 
+func sameSearchRel(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func shareVirtualPath(shareID, shareRoot, nodeRel string) string {
+	rest := nodeRel
+	if shareRoot != "" {
+		if nodeRel == shareRoot {
+			rest = ""
+		} else if strings.HasPrefix(nodeRel, shareRoot+"/") {
+			rest = nodeRel[len(shareRoot)+1:]
+		} else {
+			return ""
+		}
+	}
+	if rest == "" {
+		return "/" + shareID
+	}
+	return "/" + shareID + "/" + rest
+}
+
 func (idx *searchIndex) query(q searchQuery, perm Perm) (results []searchResult, total int, hasMore bool, status searchStatus) {
+	return idx.queryScopes(q, []searchScope{{rel: q.scopeRel, perms: perm}}, "", perm)
+}
+
+func (idx *searchIndex) queryScopes(q searchQuery, scopes []searchScope, user string, base Perm) (results []searchResult, total int, hasMore bool, status searchStatus) {
 	results = make([]searchResult, 0)
 	idx.mu.RLock()
 	status = idx.statusLocked()
-	scopeID, ok := idx.dirs[idx.dirKey(q.scopeRel)]
-	if !ok {
+	type activeScope struct {
+		searchScope
+		id int32
+	}
+	active := make([]activeScope, 0, len(scopes))
+	for _, sc := range scopes {
+		id, ok := idx.dirs[idx.dirKey(sc.rel)]
+		if !ok {
+			continue
+		}
+		active = append(active, activeScope{searchScope: sc, id: id})
+	}
+	if len(active) == 0 {
 		idx.mu.RUnlock()
 		return results, 0, false, status
 	}
-	allowHidden := perm.Has(PermS)
 	nodes := idx.nodes
 	lessID := func(a, b int32) bool {
 		na, nb := &nodes[a], &nodes[b]
@@ -1003,8 +1051,9 @@ func (idx *searchIndex) query(q searchQuery, perm Perm) (results []searchResult,
 	}
 
 	type searchHit struct {
-		id   int32
-		lkey string // lowercase relative path, only for sort=path
+		id    int32
+		scope int
+		lkey  string // lowercase virtual path, only for sort=path
 	}
 	byPath := q.sortKey == "path"
 	better := func(a, b searchHit) bool {
@@ -1015,12 +1064,27 @@ func (idx *searchIndex) query(q searchQuery, perm Perm) (results []searchResult,
 				}
 				return a.lkey < b.lkey
 			}
+			if a.id != b.id {
+				if q.desc {
+					return a.id > b.id
+				}
+				return a.id < b.id
+			}
 			if q.desc {
-				return a.id > b.id
+				return a.scope > b.scope
+			}
+			return a.scope < b.scope
+		}
+		c := cmp(a.id, b.id)
+		if c == 0 {
+			if a.scope != b.scope {
+				if q.desc {
+					return a.scope > b.scope
+				}
+				return a.scope < b.scope
 			}
 			return a.id < b.id
 		}
-		c := cmp(a.id, b.id)
 		if q.desc {
 			return c > 0
 		}
@@ -1078,44 +1142,56 @@ func (idx *searchIndex) query(q searchQuery, perm Perm) (results []searchResult,
 		}
 	}
 
-	for id := int32(1); id < int32(len(nodes)); id++ {
-		n := &nodes[id]
-		if n.isDead() {
-			continue
-		}
-		if scopeID != 0 {
-			desc := false
-			for p := n.parent; p >= 0; p = nodes[p].parent {
-				if p == scopeID {
-					desc = true
-					break
-				}
-			}
-			if !desc {
+	for si, sc := range active {
+		scopeID := sc.id
+		allowHidden := sc.perms.Has(PermS)
+		for id := int32(1); id < int32(len(nodes)); id++ {
+			n := &nodes[id]
+			if n.isDead() {
 				continue
 			}
-		}
-		if !allowHidden {
-			hidden := false
-			for p := n.parent; p > 0; p = nodes[p].parent {
-				if strings.HasPrefix(nodes[p].name, ".") {
-					hidden = true
-					break
+			if scopeID != 0 {
+				desc := false
+				for p := n.parent; p >= 0; p = nodes[p].parent {
+					if p == scopeID {
+						desc = true
+						break
+					}
+				}
+				if !desc {
+					continue
 				}
 			}
-			if hidden || strings.HasPrefix(n.name, ".") {
+			if !allowHidden {
+				hidden := false
+				for p := n.parent; p > 0; p = nodes[p].parent {
+					if strings.HasPrefix(nodes[p].name, ".") {
+						hidden = true
+						break
+					}
+				}
+				if hidden || strings.HasPrefix(n.name, ".") {
+					continue
+				}
+			}
+			if !idx.nodeNameMatches(n.lname, q.terms) {
 				continue
 			}
+			h := searchHit{id: id, scope: si}
+			if byPath {
+				nodeRel := idx.relOfNodeLocked(id)
+				vpath := "/" + nodeRel
+				if sc.shareID != "" {
+					vpath = shareVirtualPath(sc.shareID, sc.shareRoot, nodeRel)
+					if vpath == "" {
+						continue
+					}
+				}
+				h.lkey = strings.ToLower(vpath)
+			}
+			total++
+			addHit(h)
 		}
-		if !idx.nodeNameMatches(n.lname, q.terms) {
-			continue
-		}
-		total++
-		h := searchHit{id: id}
-		if byPath {
-			h.lkey = strings.ToLower(idx.relOfNodeLocked(id))
-		}
-		addHit(h)
 	}
 
 	// Sort the small kept set best-first for stable pagination.
@@ -1132,29 +1208,48 @@ func (idx *searchIndex) query(q searchQuery, perm Perm) (results []searchResult,
 	if start < len(hits) && end > len(hits) {
 		end = len(hits)
 	}
+	type rawResult struct {
+		r       searchResult
+		physRel string
+	}
+	var raw []rawResult
 	if end > start {
-		raw := make([]searchResult, 0, end-start)
+		raw = make([]rawResult, 0, end-start)
 		for _, h := range hits[start:end] {
 			n := &nodes[h.id]
-			raw = append(raw, searchResult{
-				Name:     n.name,
-				Path:     "/" + idx.relOfNodeLocked(h.id),
-				Dir:      n.isDir(),
-				Size:     n.size,
-				MTime:    n.mtime,
-				Editable: !n.isDir() && isTextExt(n.name) && n.size <= maxEditSize,
-			})
-		}
-		idx.mu.RUnlock()
-		for _, r := range raw {
-			// Defense in depth: re-validate path access and refresh the
-			// displayed metadata. Stale entries that vanished are skipped.
-			if idx.srv != nil {
-				if _, _, code := idx.srv.resolve(r.Path, perm); code != 0 {
+			nodeRel := idx.relOfNodeLocked(h.id)
+			sc := active[h.scope]
+			vpath := "/" + nodeRel
+			if sc.shareID != "" {
+				vpath = shareVirtualPath(sc.shareID, sc.shareRoot, nodeRel)
+				if vpath == "" {
 					continue
 				}
 			}
-			st, err := os.Stat(idx.fullFromRel(strings.TrimPrefix(r.Path, "/")))
+			raw = append(raw, rawResult{
+				r: searchResult{
+					Name:     n.name,
+					Path:     vpath,
+					Dir:      n.isDir(),
+					Size:     n.size,
+					MTime:    n.mtime,
+					Editable: !n.isDir() && isTextExt(n.name) && n.size <= maxEditSize,
+				},
+				physRel: nodeRel,
+			})
+		}
+	}
+	idx.mu.RUnlock()
+	for _, item := range raw {
+		r := item.r
+		// Defense in depth: re-validate path access and refresh the displayed
+		// metadata. Stale entries that vanished are skipped.
+		if idx.srv != nil {
+			up, code := idx.srv.resolveUserPathInfo(user, r.Path, base)
+			if code != 0 || !sameSearchRel(up.rel, item.physRel) {
+				continue
+			}
+			st, err := os.Stat(up.full)
 			if err != nil {
 				continue
 			}
@@ -1169,10 +1264,24 @@ func (idx *searchIndex) query(q searchQuery, perm Perm) (results []searchResult,
 			r.MTime = st.ModTime().Unix()
 			r.Editable = !r.Dir && isTextExt(r.Name) && r.Size <= maxEditSize
 			results = append(results, r)
+			continue
 		}
-		return results, total, hasMore, status
+		st, err := os.Stat(idx.fullFromRel(item.physRel))
+		if err != nil {
+			continue
+		}
+		if st.IsDir() != r.Dir {
+			continue
+		}
+		if st.IsDir() {
+			r.Size = 0
+		} else {
+			r.Size = st.Size()
+		}
+		r.MTime = st.ModTime().Unix()
+		r.Editable = !r.Dir && isTextExt(r.Name) && r.Size <= maxEditSize
+		results = append(results, r)
 	}
-	idx.mu.RUnlock()
 	return results, total, hasMore, status
 }
 
@@ -1466,15 +1575,72 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if rawPath == "" {
 		rawPath = "/"
 	}
-	rel, full, code := s.resolve(rawPath, perm)
-	if code != 0 {
-		httpPathErr(w, code)
-		return
-	}
-	st, err := os.Stat(full)
-	if err != nil || !st.IsDir() {
-		httpErr(w, 404, "directory not found")
-		return
+	live := s.liveCfg()
+	shared := live != nil && len(live.shares) > 0
+	var scopes []searchScope
+	respPerm := perm
+	if shared {
+		clean, valid := normalizeVirtualPath(rawPath)
+		if !valid {
+			httpErr(w, 400, "bad path")
+			return
+		}
+		if clean == "" {
+			ids := make([]string, 0, len(live.shares))
+			for id := range live.shares {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				p, ok := s.sharePermission(user, id)
+				if !ok || !p.Has(PermL) || !perm.Has(PermL) {
+					continue
+				}
+				info, code := s.resolveUserPathInfo(user, "/"+id, perm)
+				if code != 0 || !info.perms.Has(PermL) {
+					continue
+				}
+				st, err := os.Stat(info.full)
+				if err != nil || !st.IsDir() {
+					continue
+				}
+				scopes = append(scopes, searchScope{
+					rel: info.rel, shareID: id, shareRoot: info.shareRoot, perms: info.perms,
+				})
+			}
+			respPerm = s.effectivePerm(user, perm)
+		} else {
+			info, code := s.resolveUserPathInfo(user, rawPath, perm)
+			if code != 0 {
+				httpPathErr(w, code)
+				return
+			}
+			if !info.perms.Has(PermL) {
+				writeJSON(w, 403, map[string]any{"error": "no list permission", "perms": info.perms.String(), "user": user, "logged": logged})
+				return
+			}
+			st, err := os.Stat(info.full)
+			if err != nil || !st.IsDir() {
+				httpErr(w, 404, "directory not found")
+				return
+			}
+			scopes = append(scopes, searchScope{
+				rel: info.rel, shareID: info.shareID, shareRoot: info.shareRoot, perms: info.perms,
+			})
+			respPerm = info.perms
+		}
+	} else {
+		rel, full, code := s.resolve(rawPath, perm)
+		if code != 0 {
+			httpPathErr(w, code)
+			return
+		}
+		st, err := os.Stat(full)
+		if err != nil || !st.IsDir() {
+			httpErr(w, 404, "directory not found")
+			return
+		}
+		scopes = append(scopes, searchScope{rel: rel, perms: perm})
 	}
 	sortKey := strings.ToLower(strings.TrimSpace(qp.Get("sort")))
 	if sortKey == "" {
@@ -1518,11 +1684,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "missing query")
 		return
 	}
-	results, total, hasMore, stt := s.search.query(searchQuery{
-		terms: terms, scopeRel: rel, sortKey: sortKey, desc: desc, offset: offset, limit: limit,
-	}, perm)
-	outPath := "/" + rel
-	if rel == "" {
+	results, total, hasMore, stt := s.search.queryScopes(searchQuery{
+		terms: terms, sortKey: sortKey, desc: desc, offset: offset, limit: limit,
+	}, scopes, user, perm)
+	outRel := ""
+	if shared {
+		outRel, _ = normalizeVirtualPath(rawPath)
+	} else if len(scopes) > 0 {
+		outRel = scopes[0].rel
+	}
+	outPath := "/" + outRel
+	if outRel == "" {
 		outPath = "/"
 	} else {
 		outPath += "/"
@@ -1543,7 +1715,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"indexed":  stt.Indexed,
 		"updated":  stt.Updated,
 		"source":   stt.Source,
-		"perms":    perm.String(),
+		"perms":    respPerm.String(),
 		"user":     user,
 		"logged":   logged,
 	})

@@ -751,29 +751,42 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if qp == "" {
 		qp = "/"
 	}
-	if len(s.cfg.Shares) > 0 && (qp == "/" || qp == "") {
-		entries := make([]listEntry, 0, len(s.cfg.Shares))
-		for id := range s.cfg.Shares {
-			p, ok := s.sharePermission(user, id)
-			if !ok || !p.Has(PermL) || !perm.Has(PermL) {
-				continue
-			}
-			entries = append(entries, listEntry{Name: id, Dir: true})
+	liveShares := s.liveCfg().shares
+	if len(liveShares) > 0 {
+		cleanQp, valid := normalizeVirtualPath(qp)
+		if !valid {
+			httpPathErr(w, 400)
+			return
 		}
-		sort.Slice(entries, func(i, j int) bool { return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name) })
-		writeJSON(w, 200, map[string]any{"path": "/", "perms": perm.String(), "user": user, "logged": logged, "entries": entries})
-		return
+		if cleanQp == "" {
+			if !perm.Has(PermL) {
+				writeJSON(w, 403, map[string]any{"error": "no list permission", "perms": perm.String(), "user": user, "logged": logged})
+				return
+			}
+			entries := make([]listEntry, 0, len(liveShares))
+			for id := range liveShares {
+				p, ok := s.sharePermission(user, id)
+				if !ok || !p.Has(PermL) || !perm.Has(PermL) {
+					continue
+				}
+				entries = append(entries, listEntry{Name: id, Dir: true})
+			}
+			sort.Slice(entries, func(i, j int) bool { return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name) })
+			writeJSON(w, 200, map[string]any{"path": "/", "perms": s.effectivePerm(user, perm).String(), "user": user, "logged": logged, "entries": entries})
+			return
+		}
 	}
-	rel, full, requestPerm, code := s.resolveUserPath(user, qp, perm)
-	perm &= requestPerm
+	up, code := s.resolveUserPathInfo(user, qp, perm)
 	if code != 0 {
 		httpPathErr(w, code)
 		return
 	}
+	perm = up.perms
 	if !perm.Has(PermL) {
 		writeJSON(w, 403, map[string]any{"error": "no list permission", "perms": perm.String(), "user": user, "logged": logged})
 		return
 	}
+	rel, full := up.rel, up.full
 	st, err := os.Stat(full)
 	if err != nil || !st.IsDir() {
 		httpErr(w, 404, "directory not found")
@@ -802,6 +815,9 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if isReparsePoint(entryInfo) {
+			if up.shareID != "" && !s.realWithinShare(up.shareRoot, entryPath) {
+				continue
+			}
 			if rr, ok := realRel(s.rootReal, entryPath); !ok || isTrash(rr) || (hiddenPath(rr) && !perm.Has(PermS)) {
 				continue
 			}
@@ -825,8 +841,8 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
 	})
-	outPath := "/" + rel
-	if rel == "" {
+	outPath := "/" + up.virtual
+	if up.virtual == "" {
 		outPath = "/"
 	} else {
 		outPath += "/"
@@ -851,16 +867,21 @@ func (s *Server) handleExists(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	qp := r.URL.Query().Get("path")
-	rel, full, requestPerm, code := s.resolveUserPath(user, qp, perm)
-	perm &= requestPerm
+	up, code := s.resolveUserPathInfo(user, qp, perm)
 	if code != 0 {
 		httpPathErr(w, code)
 		return
 	}
-	if rel == "" {
+	perm = up.perms
+	if !perm.Has(PermU) {
+		httpErr(w, 403, "no upload permission")
+		return
+	}
+	if up.virtual == "" {
 		httpErr(w, 400, "bad path")
 		return
 	}
+	full := up.full
 	out := map[string]any{"exists": false, "dir": false}
 	if st, err := os.Lstat(full); err == nil {
 		out["exists"] = true
@@ -875,15 +896,18 @@ func (s *Server) handleExists(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	perm, user, _, _ := s.auth(r)
-	rel, full, code := s.resolve(r.URL.Path, perm)
-	if code != 0 || rel == "" {
+	basePerm := perm
+	up, code := s.resolveUserPathInfo(user, r.URL.Path, perm)
+	if code != 0 || up.virtual == "" {
 		http.NotFound(w, r)
 		return
 	}
+	perm = up.perms
 	if !perm.Has(PermR) {
 		httpErr(w, 403, "no read permission")
 		return
 	}
+	rel, full := up.rel, up.full
 	if r.URL.Query().Has("text") {
 		s.handleText(w, r, rel, full)
 		return
@@ -892,21 +916,21 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		// Static site hosting: redirect to the trailing-slash URL so relative
 		// links resolve inside the directory, then serve index.html/index.htm.
 		if !strings.HasSuffix(r.URL.Path, "/") {
-			// Build from the cleaned relative path, never from r.URL.Path:
+			// Build from the cleaned virtual path, never from r.URL.Path:
 			// a request for //evil.com would otherwise redirect to //evil.com/
 			// (scheme-relative URL -> open redirect to an external host).
-			loc := (&url.URL{Path: "/" + rel + "/", RawQuery: r.URL.RawQuery}).String()
+			loc := (&url.URL{Path: "/" + up.virtual + "/", RawQuery: r.URL.RawQuery}).String()
 			http.Redirect(w, r, loc, http.StatusMovedPermanently)
 			return
 		}
 		served := false
 		for _, idx := range []string{"index.html", "index.htm"} {
-			irel, ifull, icode := s.resolve(strings.TrimSuffix(r.URL.Path, "/")+"/"+idx, perm)
-			if icode != 0 || irel == "" {
+			iup, icode := s.resolveUserPathInfo(user, "/"+up.virtual+"/"+idx, basePerm)
+			if icode != 0 || iup.virtual == "" || !iup.perms.Has(PermR) {
 				continue
 			}
-			if ist, ierr := os.Stat(ifull); ierr == nil && !ist.IsDir() {
-				rel, full = irel, ifull
+			if ist, ierr := os.Stat(iup.full); ierr == nil && !ist.IsDir() {
+				rel, full = iup.rel, iup.full
 				served = true
 				break
 			}
@@ -1051,12 +1075,17 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "upload path must include a file name")
 		return
 	}
-	rel, full, requestPerm, code := s.resolveUserPath(user, r.URL.Path, perm)
-	perm &= requestPerm
+	up, code := s.resolveUserPathInfo(user, r.URL.Path, perm)
 	if code != 0 {
 		httpPathErr(w, code)
 		return
 	}
+	perm = up.perms
+	if !perm.Has(PermU) {
+		httpErr(w, 403, "no upload permission")
+		return
+	}
+	rel, full := up.rel, up.full
 	if rel == "" {
 		httpErr(w, 400, "bad path")
 		return
@@ -1075,8 +1104,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// (http://host:9212/#/dir/ silently becomes PUT /file). Editor saves
 	// (PUT ?enc=) of an existing root-level text file are exempt so editing
 	// them keeps working; they cannot be used to create arbitrary root files.
-	rootEditorSave := editorSave && targetExists && isTextExt(rel)
-	if !s.liveCfg().allowRootUpload && !strings.Contains(rel, "/") && !rootEditorSave {
+	within := up.shareRel
+	rootEditorSave := editorSave && targetExists && within != "" && isTextExt(within)
+	if !s.liveCfg().allowRootUpload && within != "" && !strings.Contains(within, "/") && !rootEditorSave {
 		dlog("reject upload to root %s ip=%s (AllowRootUpload=false)", rel, clientIP(r))
 		httpErr(w, 400, "upload to root directory is disabled")
 		return
@@ -1245,33 +1275,44 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "bad request")
 		return
 	}
-	type item struct{ rel, full string }
+	type item struct {
+		rel, full, virtual string
+		perms              Perm
+		shareRoot          string
+		shared             bool
+	}
 	var items []item
 	seen := map[string]bool{}
+	basePerm := perm
+	sharedMode := len(s.liveCfg().shares) > 0
 	for _, p := range req.Paths {
-		rel, full, requestPerm, code := s.resolveUserPath(user, p, perm)
-		if len(s.cfg.Shares) > 0 {
-			if !requestPerm.Has(PermR) {
-				httpErr(w, 403, "no read permission for share")
-				return
-			}
-			perm &= requestPerm
-		}
+		up, code := s.resolveUserPathInfo(user, p, basePerm)
 		if code != 0 {
 			httpPathErr(w, code)
 			return
 		}
-		if rel == "" {
+		if up.virtual == "" {
 			httpErr(w, 400, "bad path")
 			return
 		}
-		if _, err := os.Stat(full); err != nil {
+		if !up.perms.Has(PermR) {
+			if sharedMode {
+				httpErr(w, 403, "no read permission for share")
+			} else {
+				httpErr(w, 403, "no read permission")
+			}
+			return
+		}
+		if _, err := os.Stat(up.full); err != nil {
 			httpErr(w, 404, "not found")
 			return
 		}
-		if !seen[rel] {
-			seen[rel] = true
-			items = append(items, item{rel, full})
+		if !seen[up.rel] {
+			seen[up.rel] = true
+			items = append(items, item{
+				rel: up.rel, full: up.full, virtual: up.virtual,
+				perms: up.perms, shareRoot: up.shareRoot, shared: up.shareID != "",
+			})
 		}
 	}
 	// Walk the resolved target for links/junctions, otherwise WalkDir treats a
@@ -1285,7 +1326,11 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	}
 	name := "webd.zip"
 	if len(items) == 1 {
-		name = path.Base(items[0].rel) + ".zip"
+		base := path.Base(items[0].virtual)
+		if base == "" || base == "." || base == "/" {
+			base = path.Base(items[0].rel)
+		}
+		name = base + ".zip"
 	} else if d := strings.Trim(req.Dir, "/"); d != "" {
 		name = path.Base(d) + ".zip"
 	} else if rb := filepath.Base(strings.TrimRight(s.root, `/\`)); rb != "" && rb != "." && rb != string(filepath.Separator) {
@@ -1302,12 +1347,18 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 
-	walker := &zipWalker{s: s, zw: zw, perm: perm, ancestor: map[string]bool{}}
 	for _, it := range items {
-		base := path.Base(it.rel)
+		base := path.Base(it.virtual)
+		if base == "" || base == "." || base == "/" {
+			base = path.Base(it.rel)
+		}
 		info, err := os.Stat(it.full)
 		if err != nil {
 			continue
+		}
+		walker := &zipWalker{
+			s: s, zw: zw, perm: it.perms, shareRoot: it.shareRoot, shared: it.shared,
+			ancestor: map[string]bool{},
 		}
 		if !info.IsDir() {
 			if err := walker.addFile(it.full, base); err != nil {
@@ -1323,7 +1374,6 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 		key := filepath.Clean(it.full)
 		walker.ancestor[key] = true
 		err = walker.walk(it.full, base, it.rel)
-		delete(walker.ancestor, key)
 		if err != nil {
 			break
 		}
@@ -1335,10 +1385,12 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 // used to be opened as files, aborting the walk and silently truncating the
 // archive), skips private targets and guards against link cycles.
 type zipWalker struct {
-	s        *Server
-	zw       *zip.Writer
-	perm     Perm
-	ancestor map[string]bool // real directory paths on the current recursion path
+	s         *Server
+	zw        *zip.Writer
+	perm      Perm
+	shareRoot string
+	shared    bool
+	ancestor  map[string]bool // real directory paths on the current recursion path
 }
 
 func (z *zipWalker) walk(dir, entryPrefix, relPrefix string) error {
@@ -1357,6 +1409,9 @@ func (z *zipWalker) walk(dir, entryPrefix, relPrefix string) error {
 			continue
 		}
 		if isReparsePoint(deInfo) {
+			if z.shared && !z.s.realWithinShare(z.shareRoot, full) {
+				continue
+			}
 			rp, err := resolvedFilePath(full)
 			if err != nil {
 				continue
@@ -1429,13 +1484,19 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 403, "no modify permission")
 		return
 	}
+	basePerm := perm
 	q := r.URL.Query()
-	rel, full, requestPerm, code := s.resolveUserPath(user, r.URL.Path, perm)
-	perm &= requestPerm
+	up, code := s.resolveUserPathInfo(user, r.URL.Path, perm)
 	if code != 0 {
 		httpPathErr(w, code)
 		return
 	}
+	perm = up.perms
+	if !perm.Has(PermM) {
+		httpErr(w, 403, "no modify permission")
+		return
+	}
+	rel, full := up.rel, up.full
 	if rel == "" {
 		httpErr(w, 400, "bad path")
 		return
@@ -1475,18 +1536,23 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !strings.HasPrefix(dst, "/") {
-			parent := path.Dir("/" + rel)
+			parent := path.Dir("/" + up.virtual)
 			dst = strings.TrimSuffix(parent, "/") + "/" + dst
 		}
-		drel, dfull, dstPerm, code := s.resolveUserPath(user, dst, perm)
-		if len(s.cfg.Shares) > 0 && dstPerm&PermM == 0 {
-			httpErr(w, 403, "destination share is not writable")
+		dup, dcode := s.resolveUserPathInfo(user, dst, basePerm)
+		if dcode != 0 {
+			httpPathErr(w, dcode)
 			return
 		}
-		if code != 0 {
-			httpPathErr(w, code)
+		if !dup.perms.Has(PermM) {
+			if len(s.liveCfg().shares) > 0 {
+				httpErr(w, 403, "destination share is not writable")
+			} else {
+				httpErr(w, 403, "no modify permission")
+			}
 			return
 		}
+		drel, dfull := dup.rel, dup.full
 		if drel == "" {
 			httpErr(w, 400, "bad destination")
 			return

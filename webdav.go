@@ -90,7 +90,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			return
 		}
 		shared := len(s.liveCfg().shares) > 0
-		if required&(PermM|PermU) != 0 && davProtectedRoot(r.URL.Path, shared) {
+		if strings.Contains(r.URL.Path, "\\") || (required&(PermM|PermU) != 0 && davProtectedRoot(r.URL.Path, shared)) {
 			http.Error(w, "protected root", 403)
 			return
 		}
@@ -143,18 +143,10 @@ func (fs secureDAVFS) resolved(name string) (string, string, error) {
 	if name == "/" || name == "" {
 		return "", fs.server.root, nil
 	}
-	if len(fs.server.liveCfg().shares) > 0 {
-		physical, _, ok := fs.server.resolveShare(fs.user, name)
-		if !ok {
-			return "", "", os.ErrPermission
-		}
-		rel, full, code := fs.server.resolve(physical, fs.perms)
-		if code != 0 {
-			return "", "", os.ErrPermission
-		}
-		return rel, full, nil
+	if strings.Contains(name, "\\") {
+		return "", "", os.ErrPermission
 	}
-	rel, full, code := fs.server.resolve(name, fs.perms)
+	rel, full, _, code := fs.server.resolveUserPath(fs.user, name, fs.perms)
 	if code != 0 {
 		return "", "", os.ErrPermission
 	}
@@ -195,7 +187,7 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 			return nil, err
 		}
 		if st, err := f.Stat(); err == nil && st.IsDir() {
-			return &davReadDirFile{File: f, fs: fs, dirRel: rel}, nil
+			return &davReadDirFile{File: f, fs: fs, virtual: name}, nil
 		}
 		return f, nil
 	}
@@ -277,7 +269,6 @@ func (f *davVirtualRoot) Readdir(count int) ([]os.FileInfo, error) {
 type davReadDirFile struct {
 	*os.File
 	fs      secureDAVFS
-	dirRel  string
 	virtual string
 }
 
@@ -288,8 +279,8 @@ func (f *davReadDirFile) Readdir(count int) ([]os.FileInfo, error) {
 	}
 	filtered := entries[:0]
 	for _, entry := range entries {
-		child := path.Join(f.dirRel, entry.Name())
-		if _, _, code := f.fs.server.resolve(child, f.fs.perms); code != 0 {
+		child := path.Join(f.virtual, entry.Name())
+		if _, _, err := f.fs.resolved(child); err != nil || strings.HasPrefix(entry.Name(), ".webd-upload-") {
 			continue
 		}
 		filtered = append(filtered, entry)
