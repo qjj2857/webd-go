@@ -745,7 +745,21 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if qp == "" {
 		qp = "/"
 	}
-	rel, full, code := s.resolve(qp, perm)
+	if len(s.cfg.Shares) > 0 && (qp == "/" || qp == "") {
+		entries := make([]listEntry, 0, len(s.cfg.Shares))
+		for id := range s.cfg.Shares {
+			p, ok := s.sharePermission(user, id)
+			if !ok || !p.Has(PermL) || !perm.Has(PermL) {
+				continue
+			}
+			entries = append(entries, listEntry{Name: id, Dir: true})
+		}
+		sort.Slice(entries, func(i, j int) bool { return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name) })
+		writeJSON(w, 200, map[string]any{"path": "/", "perms": perm.String(), "user": user, "logged": logged, "entries": entries})
+		return
+	}
+	rel, full, requestPerm, code := s.resolveUserPath(user, qp, perm)
+	perm &= requestPerm
 	if code != 0 {
 		httpPathErr(w, code)
 		return
@@ -825,13 +839,14 @@ func (s *Server) handleExists(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 405, "method not allowed")
 		return
 	}
-	perm, _, _, _ := s.auth(r)
+	perm, user, _, _ := s.auth(r)
 	if !perm.Has(PermU) {
 		httpErr(w, 403, "no upload permission")
 		return
 	}
 	qp := r.URL.Query().Get("path")
-	rel, full, code := s.resolve(qp, perm)
+	rel, full, requestPerm, code := s.resolveUserPath(user, qp, perm)
+	perm &= requestPerm
 	if code != 0 {
 		httpPathErr(w, code)
 		return
@@ -1021,7 +1036,7 @@ func (s *Server) moveToTrash(full, rel string) (string, string, error) {
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	perm, _, _, _ := s.auth(r)
+	perm, user, _, _ := s.auth(r)
 	if !perm.Has(PermU) {
 		httpErr(w, 403, "no upload permission")
 		return
@@ -1030,7 +1045,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "upload path must include a file name")
 		return
 	}
-	rel, full, code := s.resolve(r.URL.Path, perm)
+	rel, full, requestPerm, code := s.resolveUserPath(user, r.URL.Path, perm)
+	perm &= requestPerm
 	if code != 0 {
 		httpPathErr(w, code)
 		return
@@ -1227,7 +1243,14 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	var items []item
 	seen := map[string]bool{}
 	for _, p := range req.Paths {
-		rel, full, code := s.resolve(p, perm)
+		rel, full, requestPerm, code := s.resolveUserPath(user, p, perm)
+		if len(s.cfg.Shares) > 0 {
+			if !requestPerm.Has(PermR) {
+				httpErr(w, 403, "no read permission for share")
+				return
+			}
+			perm &= requestPerm
+		}
 		if code != 0 {
 			httpPathErr(w, code)
 			return
@@ -1395,13 +1418,14 @@ func (z *zipWalker) addFile(full, entry string) error {
 }
 
 func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
-	perm, _, _, _ := s.auth(r)
+	perm, user, _, _ := s.auth(r)
 	if !perm.Has(PermM) {
 		httpErr(w, 403, "no modify permission")
 		return
 	}
 	q := r.URL.Query()
-	rel, full, code := s.resolve(r.URL.Path, perm)
+	rel, full, requestPerm, code := s.resolveUserPath(user, r.URL.Path, perm)
+	perm &= requestPerm
 	if code != 0 {
 		httpPathErr(w, code)
 		return
@@ -1448,7 +1472,11 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			parent := path.Dir("/" + rel)
 			dst = strings.TrimSuffix(parent, "/") + "/" + dst
 		}
-		drel, dfull, code := s.resolve(dst, perm)
+		drel, dfull, dstPerm, code := s.resolveUserPath(user, dst, perm)
+		if len(s.cfg.Shares) > 0 && dstPerm&PermM == 0 {
+			httpErr(w, 403, "destination share is not writable")
+			return
+		}
 		if code != 0 {
 			httpPathErr(w, code)
 			return

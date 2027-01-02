@@ -16,6 +16,9 @@ import (
 // Server.cfg and are intentionally left untouched by a reload.
 type liveConfig struct {
 	users           []User
+	groups          map[string][]string
+	shares          map[string]Share
+	grants          []Grant
 	guest           Perm
 	maxSpeed        int64
 	maxConnSpeed    int64
@@ -36,11 +39,16 @@ type ReloadReport struct {
 	RestartOnly     []string // restart-only settings that differ in the file (ignored)
 	AllowRootUpload bool
 	HostCount       int
+	ShareCount      int
+	GroupCount      int
 }
 
 func liveConfigFrom(cfg *Config) *liveConfig {
 	return &liveConfig{
 		users:           append([]User(nil), cfg.Users...),
+		groups:          cloneGroups(cfg.Groups),
+		shares:          cloneShares(cfg.Shares),
+		grants:          append([]Grant(nil), cfg.Grants...),
 		guest:           cfg.Guest,
 		maxSpeed:        cfg.MaxSpeed,
 		maxConnSpeed:    cfg.MaxConnSpeed,
@@ -174,6 +182,8 @@ func (s *Server) ReloadConfig() (ReloadReport, error) {
 		Browser:         lc.browser,
 		AllowRootUpload: lc.allowRootUpload,
 		HostCount:       len(lc.hosts),
+		ShareCount:      len(lc.shares),
+		GroupCount:      len(lc.groups),
 	}
 	if fresh.Root != s.cfg.Root {
 		rep.RestartOnly = append(rep.RestartOnly, "Webd.Root 共享目录")
@@ -183,6 +193,9 @@ func (s *Server) ReloadConfig() (ReloadReport, error) {
 	}
 	if fresh.Hide != s.cfg.Hide {
 		rep.RestartOnly = append(rep.RestartOnly, "Webd.Hide 隐藏窗口")
+	}
+	if len(fresh.Shares) != len(s.cfg.Shares) {
+		rep.RestartOnly = append(rep.RestartOnly, "Webd.Share 共享映射")
 	}
 	if len(rep.RestartOnly) > 0 {
 		dlog("config reloaded; restart-only changes ignored: %s", strings.Join(rep.RestartOnly, ", "))

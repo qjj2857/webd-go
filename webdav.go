@@ -42,7 +42,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if len(s.cfg.Shares) > 0 && r.URL.Path != "/" {
+		if len(s.liveCfg().shares) > 0 && r.URL.Path != "/" {
 			_, sharePerm, ok := s.resolveShare(user, r.URL.Path)
 			if !ok {
 				http.NotFound(w, r)
@@ -54,7 +54,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		if len(s.cfg.Shares) == 0 {
+		if len(s.liveCfg().shares) == 0 {
 			pathPerm := Perm(0)
 			if perm.Has(PermS) {
 				pathPerm |= PermS
@@ -116,7 +116,7 @@ func (fs secureDAVFS) resolved(name string) (string, string, error) {
 	if name == "/" || name == "" {
 		return "", fs.server.root, nil
 	}
-	if len(fs.server.cfg.Shares) > 0 {
+	if len(fs.server.liveCfg().shares) > 0 {
 		physical, _, ok := fs.server.resolveShare(fs.user, name)
 		if !ok {
 			return "", "", os.ErrPermission
@@ -146,7 +146,7 @@ func (fs secureDAVFS) Mkdir(ctx context.Context, name string, mode os.FileMode) 
 }
 
 func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode os.FileMode) (webdav.File, error) {
-	if len(fs.server.cfg.Shares) > 0 && (name == "/" || name == "") && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+	if len(fs.server.liveCfg().shares) > 0 && (name == "/" || name == "") && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
 		return &davVirtualRoot{fs: fs}, nil
 	}
 	rel, full, err := fs.resolved(name)
@@ -221,7 +221,7 @@ func (f *davVirtualRoot) Write([]byte) (int, error)      { return 0, os.ErrPermi
 func (f *davVirtualRoot) Stat() (os.FileInfo, error)     { return davFileInfo{name: "/", dir: true}, nil }
 func (f *davVirtualRoot) Readdir(count int) ([]os.FileInfo, error) {
 	if f.items == nil {
-		for id, share := range f.fs.server.cfg.Shares {
+		for id, share := range f.fs.server.liveCfg().shares {
 			if p, ok := f.fs.server.sharePermission(f.fs.user, id); ok && p.Has(PermL) && f.fs.perms.Has(PermL) {
 				name := id
 				if share.Name != "" {
@@ -366,7 +366,7 @@ func (fs secureDAVFS) Rename(ctx context.Context, oldName, newName string) error
 }
 
 func (fs secureDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
-	if len(fs.server.cfg.Shares) > 0 && (name == "/" || name == "") {
+	if len(fs.server.liveCfg().shares) > 0 && (name == "/" || name == "") {
 		return davFileInfo{name: "/", dir: true}, nil
 	}
 	_, full, err := fs.resolved(name)

@@ -6,17 +6,32 @@ import (
 	"strings"
 )
 
-// sharePermission resolves a user/group grant for a configured share. Groups
-// map to user names; direct user grants use the username as the subject.
+func cloneGroups(src map[string][]string) map[string][]string {
+	dst := make(map[string][]string, len(src))
+	for k, v := range src {
+		dst[k] = append([]string(nil), v...)
+	}
+	return dst
+}
+
+func cloneShares(src map[string]Share) map[string]Share {
+	dst := make(map[string]Share, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 func (s *Server) sharePermission(user, shareID string) (Perm, bool) {
-	if len(s.cfg.Shares) == 0 {
+	live := s.live.Load()
+	if live == nil {
 		return 0, false
 	}
-	if _, ok := s.cfg.Shares[shareID]; !ok {
+	if _, ok := live.shares[shareID]; !ok {
 		return 0, false
 	}
 	groups := map[string]bool{}
-	for group, members := range s.cfg.Groups {
+	for group, members := range live.groups {
 		for _, member := range members {
 			if member == user {
 				groups[group] = true
@@ -24,7 +39,7 @@ func (s *Server) sharePermission(user, shareID string) (Perm, bool) {
 		}
 	}
 	var perms Perm
-	for _, grant := range s.cfg.Grants {
+	for _, grant := range live.grants {
 		if grant.Share != shareID {
 			continue
 		}
@@ -35,15 +50,22 @@ func (s *Server) sharePermission(user, shareID string) (Perm, bool) {
 	return perms, perms != 0
 }
 
-// resolveShare maps a virtual path /shareID/relative/path to an existing
-// physical location under the configured server root.
 func (s *Server) resolveShare(user, virtual string) (string, Perm, bool) {
+	live := s.live.Load()
+	if live == nil {
+		return "", 0, false
+	}
+	for _, part := range strings.Split(strings.ReplaceAll(virtual, "\\", "/"), "/") {
+		if part == ".." {
+			return "", 0, false
+		}
+	}
 	clean := strings.Trim(path.Clean("/"+strings.TrimPrefix(virtual, "/")), "/")
 	if clean == "" || clean == "." {
 		return "", 0, false
 	}
 	shareID, rest, found := strings.Cut(clean, "/")
-	share, ok := s.cfg.Shares[shareID]
+	share, ok := live.shares[shareID]
 	if !ok {
 		return "", 0, false
 	}
@@ -66,12 +88,31 @@ func (s *Server) resolveShare(user, virtual string) (string, Perm, bool) {
 	return physical, perms, true
 }
 
+func (s *Server) resolveUserPath(user, virtual string, base Perm) (rel string, full string, perms Perm, code int) {
+	live := s.live.Load()
+	if live == nil || len(live.shares) == 0 {
+		rel, full, code = s.resolve(virtual, base)
+		return rel, full, base, code
+	}
+	physical, sharePerm, ok := s.resolveShare(user, virtual)
+	if !ok {
+		return "", "", 0, 404
+	}
+	perms = base & sharePerm
+	if perms == 0 {
+		return "", "", 0, 403
+	}
+	rel, full, code = s.resolve("/"+physical, perms)
+	return rel, full, perms, code
+}
+
 func (s *Server) effectivePerm(user string, base Perm) Perm {
-	if len(s.cfg.Shares) == 0 {
+	live := s.live.Load()
+	if live == nil || len(live.shares) == 0 {
 		return base
 	}
 	var all Perm
-	for id := range s.cfg.Shares {
+	for id := range live.shares {
 		p, _ := s.sharePermission(user, id)
 		all |= p
 	}

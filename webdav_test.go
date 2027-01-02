@@ -144,12 +144,12 @@ func TestSecureDAVFSRejectsPrivateAndTraversalPaths(t *testing.T) {
 }
 
 func TestWebDAVConfigParsing(t *testing.T) {
-	cfg := &Config{Bans: map[string]int64{}}
-	text := "Webd.WebDAV true\nWebd.WebDAV.Listen 9443\nWebd.WebDAV.TLSCert cert.pem\nWebd.WebDAV.TLSKey key.pem\n"
+	cfg := &Config{Bans: map[string]int64{}, Groups: map[string][]string{}, Shares: map[string]Share{}}
+	text := "Webd.WebDAV true\nWebd.WebDAV.Listen 9443\nWebd.WebDAV.TLSCert cert.pem\nWebd.WebDAV.TLSKey key.pem\nWebd.Group engineering alice bob\nWebd.Share eng Engineering dept/eng\nWebd.Grant eng @engineering rlu\n"
 	if err := loadConfigReader(cfg, strings.NewReader("\ufeff"+text)); err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.WebDAV || len(cfg.WebDAVListen) != 1 || cfg.WebDAVListen[0] != "9443" || cfg.WebDAVTLSCert != "cert.pem" || cfg.WebDAVTLSKey != "key.pem" {
+	if !cfg.WebDAV || len(cfg.WebDAVListen) != 1 || cfg.WebDAVListen[0] != "9443" || cfg.WebDAVTLSCert != "cert.pem" || cfg.WebDAVTLSKey != "key.pem" || len(cfg.Groups["engineering"]) != 2 || cfg.Shares["eng"].Root != "dept/eng" || len(cfg.Grants) != 1 {
 		t.Fatalf("parsed config = %#v", cfg)
 	}
 }

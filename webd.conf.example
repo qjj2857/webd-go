@@ -27,6 +27,16 @@ Webd.Listen 9212
 Webd.User rlumSD admin yourpassword
 # Webd.User rl guestuser guestpass
 
+# 可选：启用虚拟共享与用户组 ACL。未配置 Webd.Share 时保持旧的单根目录权限行为。
+# Webd.Group <组名> <用户名> [更多用户名...]
+# Webd.Share <稳定ID> <显示名称> <共享根相对路径>
+# Webd.Grant <共享ID> <用户名或@组名> <权限>
+# Webd.Group engineering alice bob
+# Webd.Share eng "技术部" "部门/技术部"
+# Webd.Share public "公共资料" "公共资料"
+# Webd.Grant eng @engineering rlum
+# Webd.Grant public @engineering rl
+
 # 未登录访客权限，默认 rl；设置为 0 表示禁用访客
 # 未登录访客完全按这里的权限生效（即使配置了用户也不会自动降级）
 # 只想让访客用 wget/curl 下载已知文件、不能列目录/进网页界面时，写成 Webd.Guest r
