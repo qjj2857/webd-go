@@ -75,7 +75,13 @@ func (s *Server) recordAudit(user, source, action, virtual, destination, ip stri
 		dlog("audit open: %v", err)
 		return
 	}
-	err = errors.Join(json.NewEncoder(f).Encode(rec), f.Sync(), f.Close())
+	err = json.NewEncoder(f).Encode(rec)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		dlog("audit append: %v", err)
 	}
