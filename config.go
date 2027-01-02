@@ -90,6 +90,12 @@ type Grant struct {
 	Subject string
 	Perms   Perm
 }
+type PrivateGrant struct {
+	Owner   string
+	Subject string
+	Path    string
+	Perms   Perm
+}
 
 type Config struct {
 	Root          string
@@ -110,6 +116,7 @@ type Config struct {
 	BrandText     string
 	Private       bool
 	PrivateQuotas map[string]int64
+	PrivateGrants []PrivateGrant
 	ACMEEmail     string
 	ACMEDomains   []string
 	ACMEStaging   bool
@@ -283,6 +290,14 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			}
 		case "webd.admin":
 			cfg.Admins = append(cfg.Admins, toks[1:]...)
+		case "webd.privategrant":
+			if len(toks) != 5 {
+				return fmt.Errorf("Webd.PrivateGrant requires owner, subject, path and permissions")
+			}
+			if toks[1] == "" || toks[2] == "" || toks[3] == "" {
+				return fmt.Errorf("invalid Webd.PrivateGrant")
+			}
+			cfg.PrivateGrants = append(cfg.PrivateGrants, PrivateGrant{Owner: toks[1], Subject: toks[2], Path: strings.Trim(strings.ReplaceAll(toks[3], "\\", "/"), "/"), Perms: parsePerm(toks[4])})
 		case "webd.privatequota":
 			if len(toks) != 3 {
 				return fmt.Errorf("Webd.PrivateQuota requires username and bytes")

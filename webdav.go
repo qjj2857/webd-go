@@ -104,7 +104,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			}
 			srcPath := strings.ToLower(path.Clean(r.URL.Path))
 			dstPath := strings.ToLower(path.Clean(dst.Path))
-			if live.privateRoute(dst.Path) != route || davProtectedRoot(dst.Path, shared) || strings.HasPrefix(srcPath+"/", dstPath+"/") || strings.HasPrefix(dstPath+"/", srcPath+"/") || (shared && davShareID(dst.Path) != davShareID(r.URL.Path)) || (!shared && path.Dir(dstPath) == "/" && !s.liveCfg().allowRootUpload) {
+			if live.privateRoute(dst.Path) != route || davProtectedRoot(dst.Path, shared) || strings.HasPrefix(srcPath+"/", dstPath+"/") || strings.HasPrefix(dstPath+"/", srcPath+"/") || (shared && davShareID(dst.Path) != davShareID(r.URL.Path)) || (route == "@shared" && privateShareOwner(dst.Path) != privateShareOwner(r.URL.Path)) || (!shared && path.Dir(dstPath) == "/" && !s.liveCfg().allowRootUpload) {
 				http.Error(w, "forbidden destination", 403)
 				return
 			}
@@ -135,6 +135,13 @@ func (s *Server) webDAVHandler() http.Handler {
 	})
 }
 
+func privateShareOwner(name string) string {
+	parts := strings.Split(strings.Trim(path.Clean("/"+name), "/"), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return parts[1]
+}
 func davShareID(name string) string {
 	id, _, _ := strings.Cut(strings.TrimPrefix(path.Clean(name), "/"), "/")
 	return id
@@ -195,13 +202,15 @@ func (fs secureDAVFS) Mkdir(ctx context.Context, name string, mode os.FileMode) 
 func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode os.FileMode) (webdav.File, error) {
 	live := fs.server.liveCfg()
 	users := live.private && path.Clean("/"+name) == "/@users"
-	if (users || len(live.shares) > 0 && (name == "/" || name == "")) && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+	sharedRoot := live.private && path.Clean("/"+name) == "/@shared"
+	ownerRoot := live.private && strings.HasPrefix(path.Clean("/"+name), "/@shared/") && strings.Count(path.Clean("/"+name), "/") == 2
+	if (users || sharedRoot || ownerRoot || len(live.shares) > 0 && (name == "/" || name == "")) && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
 		if users {
 			if _, _, err := fs.resolved(name); err != nil {
 				return nil, err
 			}
 		}
-		return &davVirtualRoot{fs: fs, users: users}, nil
+		return &davVirtualRoot{fs: fs, users: users, shared: sharedRoot, ownerRoot: ownerRoot, virtual: name}, nil
 	}
 	rel, full, err := fs.resolved(name)
 	if err != nil {
@@ -267,10 +276,13 @@ func (i davFileInfo) IsDir() bool        { return i.dir }
 func (i davFileInfo) Sys() any           { return nil }
 
 type davVirtualRoot struct {
-	users bool
-	fs    secureDAVFS
-	pos   int
-	items []os.FileInfo
+	users     bool
+	shared    bool
+	ownerRoot bool
+	virtual   string
+	fs        secureDAVFS
+	pos       int
+	items     []os.FileInfo
 }
 
 func (f *davVirtualRoot) Close() error                   { return nil }
@@ -281,6 +293,26 @@ func (f *davVirtualRoot) Stat() (os.FileInfo, error)     { return davFileInfo{na
 func (f *davVirtualRoot) Readdir(count int) ([]os.FileInfo, error) {
 	if f.items == nil {
 		live := f.fs.server.liveCfg()
+		if f.shared {
+			seen := map[string]bool{}
+			for _, g := range live.privateSharesFor(f.fs.user) {
+				if !seen[g.Owner] {
+					f.items = append(f.items, davFileInfo{name: g.Owner, dir: true})
+					seen[g.Owner] = true
+				}
+			}
+		}
+		if f.ownerRoot {
+			owner := path.Base(f.virtual)
+			seen := map[string]bool{}
+			for _, g := range live.privateOwnerShares(f.fs.user, owner) {
+				part, _, _ := strings.Cut(g.Path, "/")
+				if part != "" && !seen[part] {
+					f.items = append(f.items, davFileInfo{name: part, dir: true})
+					seen[part] = true
+				}
+			}
+		}
 		for _, e := range live.privateEntries(f.fs.user, f.users) {
 			f.items = append(f.items, davFileInfo{name: e.Name, dir: true})
 		}
@@ -509,6 +541,13 @@ func (fs secureDAVFS) Rename(ctx context.Context, oldName, newName string) error
 }
 
 func (fs secureDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	clean := path.Clean("/" + name)
+	if fs.server.liveCfg().private && (clean == "/@users" || clean == "/@shared" || strings.HasPrefix(clean, "/@shared/")) {
+		if _, _, err := fs.resolved(name); err != nil {
+			return nil, err
+		}
+		return davFileInfo{name: path.Base(clean), dir: true}, nil
+	}
 	if fs.server.liveCfg().private && path.Clean("/"+name) == "/@users" {
 		if _, _, err := fs.resolved(name); err != nil {
 			return nil, err

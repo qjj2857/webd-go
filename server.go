@@ -793,17 +793,45 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	live := s.liveCfg()
 	liveShares := live.shares
-	if clean, ok := normalizeVirtualPath(qp); ok && clean == "@users" && live.private {
+	if clean, ok := normalizeVirtualPath(qp); ok && live.private && (clean == "@users" || clean == "@shared" || strings.HasPrefix(clean, "@shared/") && strings.Count(clean, "/") == 1) {
 		up, code := s.resolveUserPathInfo(user, qp, perm)
 		if code != 0 {
 			httpPathErr(w, code)
 			return
 		}
-		s.auditPrivateRead(user, "web", up, clientIP(r))
-		writeJSON(w, 200, map[string]any{"path": "/@users/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": live.privateEntries(user, true)})
+		if clean == "@users" {
+			s.auditPrivateRead(user, "web", up, clientIP(r))
+			writeJSON(w, 200, map[string]any{"path": "/@users/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": live.privateEntries(user, true)})
+			return
+		}
+		entries := []listEntry{}
+		if clean == "@shared" {
+			seen := map[string]bool{}
+			for _, g := range live.privateSharesFor(user) {
+				if !seen[g.Owner] {
+					entries = append(entries, listEntry{Name: g.Owner, Dir: true})
+					seen[g.Owner] = true
+				}
+			}
+		} else {
+			owner := strings.TrimPrefix(clean, "@shared/")
+			seen := map[string]bool{}
+			for _, g := range live.privateOwnerShares(user, owner) {
+				name := g.Path
+				if strings.HasPrefix(name, owner+"/") {
+					name = strings.TrimPrefix(name, owner+"/")
+				}
+				part, _, _ := strings.Cut(name, "/")
+				if part != "" && !seen[part] {
+					entries = append(entries, listEntry{Name: part, Dir: true})
+					seen[part] = true
+				}
+			}
+		}
+		writeJSON(w, 200, map[string]any{"path": "/" + clean + "/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": entries})
 		return
 	}
-	if len(liveShares) > 0 {
+	if len(liveShares) > 0 || live.private {
 		cleanQp, valid := normalizeVirtualPath(qp)
 		if !valid {
 			httpPathErr(w, 400)
@@ -858,6 +886,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, de := range des {
 		name := de.Name()
+		if strings.HasPrefix(up.shareID, "private:") {
+			owner := strings.TrimPrefix(up.shareID, "private:")
+			if !live.privateVisible(user, owner, up.shareRel, name) {
+				continue
+			}
+		}
 		if strings.EqualFold(name, ".Trash") || rel == "" && (internalStore(name) || live.privateRoute(name) != "") {
 			continue
 		}

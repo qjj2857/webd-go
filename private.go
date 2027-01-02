@@ -31,6 +31,9 @@ func (l *liveConfig) privateEntries(user string, users bool) []listEntry {
 	var entries []listEntry
 	if !users {
 		entries = append(entries, listEntry{Name: "@private", Dir: true})
+		if len(l.privateSharesFor(user)) > 0 {
+			entries = append(entries, listEntry{Name: "@shared", Dir: true})
+		}
 	}
 	if slices.Contains(l.admins, user) {
 		if !users {
@@ -44,6 +47,33 @@ func (l *liveConfig) privateEntries(user string, users bool) []listEntry {
 	}
 	return entries
 }
+func (l *liveConfig) privateSharesFor(user string) []PrivateGrant {
+	var out []PrivateGrant
+	for _, g := range l.privateGrants {
+		if g.Subject == user && l.knownUser(g.Owner) {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+func (l *liveConfig) privateVisible(user, owner, dir, name string) bool {
+	child := strings.Trim(strings.Trim(dir, "/")+"/"+name, "/")
+	for _, g := range l.privateOwnerShares(user, owner) {
+		if child == g.Path || strings.HasPrefix(child, g.Path+"/") || strings.HasPrefix(g.Path, child+"/") {
+			return true
+		}
+	}
+	return false
+}
+func (l *liveConfig) privateOwnerShares(user, owner string) []PrivateGrant {
+	var out []PrivateGrant
+	for _, g := range l.privateSharesFor(user) {
+		if g.Owner == owner {
+			out = append(out, g)
+		}
+	}
+	return out
+}
 func (l *liveConfig) privateRoute(v string) string {
 	if !l.private {
 		return ""
@@ -53,10 +83,49 @@ func (l *liveConfig) privateRoute(v string) string {
 		return ""
 	}
 	first, _, _ := strings.Cut(clean, "/")
-	if first == "@private" || first == "@users" {
+	if first == "@private" || first == "@users" || first == "@shared" {
 		return first
 	}
 	return ""
+}
+func (s *Server) resolveSharedPrivate(user, owner, rest, virtual string, base Perm) (userPath, int) {
+	var rights Perm
+	best := -1
+	for _, g := range s.liveCfg().privateOwnerShares(user, owner) {
+		if (rest == g.Path || strings.HasPrefix(rest, g.Path+"/")) && len(g.Path) > best {
+			rights = g.Perms
+			best = len(g.Path)
+		} else if strings.HasPrefix(g.Path, rest+"/") && len(rest) > best {
+			rights = PermR | PermL
+			best = len(rest)
+		}
+	}
+	if best < 0 {
+		return userPath{}, 404
+	}
+	if !rights.Has(PermR) {
+		return userPath{}, 404
+	}
+	if rights == PermR|PermL && rest != "" {
+		rights = PermR | PermL
+	}
+	sharePerm := PermR | PermL | PermU
+	if base.Has(PermS) {
+		sharePerm |= PermS
+	}
+	p, code := s.resolvePrivatePath(owner, "@private/"+rest, sharePerm)
+	if code != 0 {
+		return userPath{}, code
+	}
+	p.virtual = virtual
+	p.shareRel = rest
+	p.perms &= base & rights
+	p.shareID = "private:" + owner
+	p.owner = owner
+	if p.perms == 0 {
+		return userPath{}, 403
+	}
+	return p, 0
 }
 func (s *Server) resolvePrivatePath(user, clean string, base Perm) (userPath, int) {
 	l := s.liveCfg()
@@ -65,6 +134,22 @@ func (s *Server) resolvePrivatePath(user, clean string, base Perm) (userPath, in
 	}
 	first, rest, _ := strings.Cut(clean, "/")
 	target := user
+	if first == "@shared" {
+		if rest == "" {
+			if len(l.privateSharesFor(user)) == 0 {
+				return userPath{}, 404
+			}
+			return userPath{virtual: clean, perms: base&PermR | PermL, shareID: "@shared"}, 0
+		}
+		owner, sharePath, _ := strings.Cut(rest, "/")
+		if owner == "" || len(l.privateOwnerShares(user, owner)) == 0 {
+			return userPath{}, 404
+		}
+		if sharePath == "" {
+			return userPath{virtual: clean, perms: base&PermR | PermL, shareID: "@shared:" + owner}, 0
+		}
+		return s.resolveSharedPrivate(user, owner, sharePath, clean, base)
+	}
 	if first == "@users" {
 		if !slices.Contains(l.admins, user) {
 			return userPath{}, 404
@@ -122,7 +207,7 @@ func (s *Server) resolvePrivatePath(user, clean string, base Perm) (userPath, in
 	if !ok || rr != rootRel && !strings.HasPrefix(rr, rootRel+"/") {
 		return userPath{}, 404
 	}
-	return userPath{rel: rel, full: full, virtual: clean, shareID: "private:" + target, shareRoot: rootRel, shareRel: rest, perms: base}, 0
+	return userPath{rel: rel, full: full, virtual: clean, shareID: "private:" + target, shareRoot: rootRel, shareRel: rest, perms: base, owner: target}, 0
 }
 func (s *Server) auditPrivateRead(user, source string, p userPath, ip string) {
 	if strings.HasPrefix(p.virtual, "@users/") || p.virtual == "@users" {

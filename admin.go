@@ -61,7 +61,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	for _, g := range live.grants {
 		grants = append(grants, map[string]string{"share": g.Share, "subject": g.Subject, "perms": g.Perms.String()})
 	}
-	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "private": live.private, "trash_days": live.trashDays, "browser_title": live.browserTitle, "brand_text": live.brandText, "private_quotas": live.privateQuotas, "config_version": version})
+	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "private": live.private, "trash_days": live.trashDays, "browser_title": live.browserTitle, "brand_text": live.brandText, "private_quotas": live.privateQuotas, "private_grants": live.privateGrants, "config_version": version})
 }
 func (s *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -94,12 +94,19 @@ type adminConfigGrant struct {
 	Subject string `json:"subject"`
 	Perms   string `json:"perms"`
 }
+type adminPrivateGrant struct {
+	Owner   string `json:"owner"`
+	Subject string `json:"subject"`
+	Path    string `json:"path"`
+	Perms   string `json:"perms"`
+}
 type adminConfigInput struct {
 	Version       string              `json:"version"`
 	Users         []adminConfigUser   `json:"users"`
 	Groups        map[string][]string `json:"groups"`
 	Shares        []adminConfigShare  `json:"shares"`
 	Grants        []adminConfigGrant  `json:"grants"`
+	PrivateGrants []adminPrivateGrant `json:"private_grants"`
 	Admins        []string            `json:"admins"`
 	VersionDays   map[string]int      `json:"version_days"`
 	Private       *bool               `json:"private"`
@@ -129,7 +136,8 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 405, "method not allowed")
 		return
 	}
-	if _, ok := s.requireAdmin(w, r); !ok {
+	adminUser, ok := s.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -177,6 +185,11 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	if in.PrivateQuotas == nil {
 		quotas := cloneInt64Map(s.liveCfg().privateQuotas)
 		in.PrivateQuotas = &quotas
+	}
+	if in.PrivateGrants == nil {
+		for _, g := range s.liveCfg().privateGrants {
+			in.PrivateGrants = append(in.PrivateGrants, adminPrivateGrant{Owner: g.Owner, Subject: g.Subject, Path: g.Path, Perms: g.Perms.String()})
+		}
 	}
 	if in.Version == "" {
 		httpErr(w, 400, "missing config version")
@@ -237,6 +250,7 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := sha256.Sum256(candidate)
+	s.recordAudit(adminUser, "admin", "config-save", "/web-go.conf", "", clientIP(r))
 	writeJSON(w, 200, map[string]any{"saved": true, "version": hex.EncodeToString(next[:])})
 }
 func validAdminName(v string) bool {
@@ -344,6 +358,18 @@ func validateAdminInput(in adminConfigInput) error {
 		}
 		seen[a] = true
 	}
+	for _, g := range in.PrivateGrants {
+		if !users[g.Owner] || !users[g.Subject] || g.Owner == g.Subject || g.Path == "" || g.Perms == "" || validPermissionText(g.Perms) != nil {
+			return fmt.Errorf("invalid private grant")
+		}
+		if _, ok := normalizeVirtualPath("/" + g.Path); !ok || strings.HasPrefix(g.Path, "/") || strings.HasPrefix(g.Path, ".") || strings.Contains(g.Path, "//") || hiddenPath(g.Path) {
+			return fmt.Errorf("invalid private grant path")
+		}
+		perms := parsePerm(g.Perms)
+		if !perms.Has(PermR) || perms&^(PermR|PermL|PermU) != 0 {
+			return fmt.Errorf("private grant must include read and use only r/l/u")
+		}
+	}
 	for user, bytes := range *in.PrivateQuotas {
 		if !users[user] || bytes < 0 || bytes > 1<<50 {
 			return fmt.Errorf("invalid private quota for %s", user)
@@ -392,7 +418,7 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 	var lines []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(old), "\r\n", "\n"), "\n") {
 		key := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") || strings.HasPrefix(key, "webd.private ") || strings.HasPrefix(key, "webd.private\\t") || strings.HasPrefix(key, "webd.trashdays ") || strings.HasPrefix(key, "webd.browsertitle ") || strings.HasPrefix(key, "webd.brandtext ") || strings.HasPrefix(key, "webd.privatequota ") {
+		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") || strings.HasPrefix(key, "webd.private ") || strings.HasPrefix(key, "webd.private\\t") || strings.HasPrefix(key, "webd.trashdays ") || strings.HasPrefix(key, "webd.browsertitle ") || strings.HasPrefix(key, "webd.brandtext ") || strings.HasPrefix(key, "webd.privatequota ") || strings.HasPrefix(key, "webd.privategrant ") {
 			continue
 		}
 		lines = append(lines, line)
@@ -455,6 +481,19 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 	}
 	if in.BrandText != nil {
 		lines = append(lines, "Webd.BrandText "+quoteConfig(*in.BrandText))
+	}
+	privateGrants := append([]adminPrivateGrant(nil), in.PrivateGrants...)
+	sort.Slice(privateGrants, func(i, j int) bool {
+		if privateGrants[i].Owner != privateGrants[j].Owner {
+			return privateGrants[i].Owner < privateGrants[j].Owner
+		}
+		if privateGrants[i].Subject != privateGrants[j].Subject {
+			return privateGrants[i].Subject < privateGrants[j].Subject
+		}
+		return privateGrants[i].Path < privateGrants[j].Path
+	})
+	for _, g := range privateGrants {
+		lines = append(lines, "Webd.PrivateGrant "+quoteConfig(g.Owner)+" "+quoteConfig(g.Subject)+" "+quoteConfig(g.Path)+" "+canonicalPerm(g.Perms))
 	}
 	quotaUsers := make([]string, 0, len(*in.PrivateQuotas))
 	for user := range *in.PrivateQuotas {

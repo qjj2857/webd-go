@@ -121,6 +121,7 @@ type userPath struct {
 	shareRoot string // physical relative path of the share root ("" for server root)
 	shareRel  string // path within the share (same as rel in non-shared mode)
 	perms     Perm   // base permissions intersected with the share grant
+	owner     string
 }
 
 // realWithinShare reports whether full resolves (following symlinks/junctions)

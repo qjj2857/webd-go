@@ -69,14 +69,18 @@ func (s *Server) privateUsed(user string) (int64, error) {
 	return total, err
 }
 func (s *Server) checkPrivateQuota(user string, up userPath, newSize int64) error {
-	if up.shareID != "private:"+user || newSize < 0 {
+	owner := up.owner
+	if owner == "" && up.shareID == "private:"+user {
+		owner = user
+	}
+	if owner == "" || newSize < 0 {
 		return nil
 	}
-	quota := s.liveCfg().privateQuotas[user]
+	quota := s.liveCfg().privateQuotas[owner]
 	if quota <= 0 {
 		return nil
 	}
-	used, err := s.privateUsed(user)
+	used, err := s.privateUsed(owner)
 	if err != nil {
 		return err
 	}
@@ -93,10 +97,14 @@ func (s *Server) checkPrivateQuota(user string, up userPath, newSize int64) erro
 	return nil
 }
 func (s *Server) lockPrivateWrite(user string, up userPath) (func(), error) {
-	if up.shareID != "private:"+user {
+	owner := up.owner
+	if owner == "" && up.shareID == "private:"+user {
+		owner = user
+	}
+	if owner == "" {
 		return func() {}, nil
 	}
-	lock := s.privateQuotaLock(user)
+	lock := s.privateQuotaLock(owner)
 	lock.Lock()
 	return lock.Unlock, nil
 }

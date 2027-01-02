@@ -26,6 +26,7 @@ type liveConfig struct {
 	brandText       string
 	private         bool
 	privateQuotas   map[string]int64
+	privateGrants   []PrivateGrant
 	guest           Perm
 	maxSpeed        int64
 	maxConnSpeed    int64
@@ -72,7 +73,7 @@ func liveConfigFrom(cfg *Config) *liveConfig {
 		grants:      append([]Grant(nil), cfg.Grants...),
 		admins:      append([]string(nil), cfg.Admins...),
 		versionDays: cloneIntMap(cfg.VersionDays),
-		trashDays:   cfg.TrashDays, browserTitle: cfg.BrowserTitle, brandText: cfg.BrandText, privateQuotas: cloneInt64Map(cfg.PrivateQuotas),
+		trashDays:   cfg.TrashDays, browserTitle: cfg.BrowserTitle, brandText: cfg.BrandText, privateQuotas: cloneInt64Map(cfg.PrivateQuotas), privateGrants: append([]PrivateGrant(nil), cfg.PrivateGrants...),
 		private:         cfg.Private,
 		guest:           cfg.Guest,
 		maxSpeed:        cfg.MaxSpeed,

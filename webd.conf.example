@@ -9,6 +9,8 @@ Webd.Root "web"
 # Webd.Private true
 # 每用户私人空间上限（字节），0 或不设置为不限额。
 # Webd.PrivateQuota alice 10737418240
+# 指定用户共享私人目录：权限只支持 rl 或 rlu，路径相对该用户私人根目录。
+# Webd.PrivateGrant alice bob "项目/周报" rlu
 
 # 监听端口/地址，可写多条
 # 修改后需要重启程序生效（GUI 的“重载配置”不会改动它）

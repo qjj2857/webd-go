@@ -107,7 +107,7 @@ func TestAdminRewriteRetentionAndBrandRoundTrip(t *testing.T) {
 	title := "公司网盘"
 	brand := "研发文件中心"
 	days := 45
-	in := adminConfigInput{Users: []adminConfigUser{{Name: "admin", Password: "pw", Perms: "rlmu"}}, Groups: map[string][]string{}, Shares: []adminConfigShare{}, Grants: []adminConfigGrant{}, Admins: []string{"admin"}, TrashDays: &days, BrowserTitle: &title, BrandText: &brand, VersionDays: map[string]int{"root": 90}}
+	in := adminConfigInput{Users: []adminConfigUser{{Name: "admin", Password: "pw", Perms: "rlmu"}, {Name: "staff", Password: "pw", Perms: "rlu"}}, Groups: map[string][]string{}, Shares: []adminConfigShare{}, Grants: []adminConfigGrant{}, Admins: []string{"admin"}, TrashDays: &days, BrowserTitle: &title, BrandText: &brand, VersionDays: map[string]int{"root": 90}}
 	out, err := rewriteAdminConfig([]byte("Webd.Root root\nWebd.TrashDays 3\nWebd.BrowserTitle old\nWebd.BrandText old\n"), in)
 	if err != nil {
 		t.Fatal(err)
@@ -120,13 +120,14 @@ func TestAdminRewriteRetentionAndBrandRoundTrip(t *testing.T) {
 		t.Fatalf("%+v", cfg)
 	}
 	quota := int64(1234)
+	in.PrivateGrants = []adminPrivateGrant{{Owner: "admin", Subject: "staff", Path: "docs/team", Perms: "rlu"}}
 	in.PrivateQuotas = &map[string]int64{"admin": quota}
 	out, err = rewriteAdminConfig(out, in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg = &Config{}
-	if err = loadConfigReader(cfg, strings.NewReader(string(out))); err != nil || cfg.PrivateQuotas["admin"] != quota {
+	if err = loadConfigReader(cfg, strings.NewReader(string(out))); err != nil || cfg.PrivateQuotas["admin"] != quota || len(cfg.PrivateGrants) != 1 || cfg.PrivateGrants[0].Path != "docs/team" {
 		t.Fatalf("quota round trip %+v %v", cfg, err)
 	}
 	emptyQuotas := map[string]int64{}
@@ -138,6 +139,13 @@ func TestAdminRewriteRetentionAndBrandRoundTrip(t *testing.T) {
 	cfg = &Config{}
 	if err = loadConfigReader(cfg, strings.NewReader(string(out))); err != nil || len(cfg.PrivateQuotas) != 0 {
 		t.Fatalf("clear quota %+v %v", cfg, err)
+	}
+	for _, g := range []adminPrivateGrant{{Owner: "admin", Subject: "staff", Path: "../secret", Perms: "rl"}, {Owner: "admin", Subject: "staff", Path: "docs", Perms: "rlm"}, {Owner: "admin", Subject: "admin", Path: "docs", Perms: "rl"}} {
+		test := in
+		test.PrivateGrants = []adminPrivateGrant{g}
+		if err := validateAdminInput(test); err == nil {
+			t.Fatalf("accepted private grant %+v", g)
+		}
 	}
 	empty := ""
 	in.BrowserTitle = &empty
