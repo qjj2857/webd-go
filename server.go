@@ -705,7 +705,7 @@ func realRel(rootReal, full string) (string, bool) {
 	var rest []string
 	for {
 		if _, err := os.Lstat(p); err == nil {
-			rp, err := filepath.EvalSymlinks(p)
+			rp, err := resolvedFilePath(p)
 			if err != nil {
 				return "", false
 			}
@@ -777,7 +777,11 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		// Links pointing at private paths must stay invisible (metadata
 		// included). Plain entries inherit the already-validated real path of
 		// their directory, so only reparse points need an EvalSymlinks.
-		if de.Type()&os.ModeSymlink != 0 {
+		entryInfo, err := de.Info()
+		if err != nil {
+			continue
+		}
+		if isReparsePoint(entryInfo) {
 			if rr, ok := realRel(s.rootReal, entryPath); !ok || isTrash(rr) || (hiddenPath(rr) && !perm.Has(PermS)) {
 				continue
 			}
@@ -1246,7 +1250,7 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	// above already verified that the target stays inside the root and is not
 	// private.
 	for i := range items {
-		if rp, err := filepath.EvalSymlinks(items[i].full); err == nil {
+		if rp, err := resolvedFilePath(items[i].full); err == nil {
 			items[i].full = rp
 		}
 	}
@@ -1319,8 +1323,12 @@ func (z *zipWalker) walk(dir, entryPrefix, relPrefix string) error {
 		rel := path.Join(relPrefix, name)
 		entry := entryPrefix + "/" + name
 		rr := rel
-		if de.Type()&os.ModeSymlink != 0 {
-			rp, err := filepath.EvalSymlinks(full)
+		deInfo, err := de.Info()
+		if err != nil {
+			continue
+		}
+		if isReparsePoint(deInfo) {
+			rp, err := resolvedFilePath(full)
 			if err != nil {
 				continue
 			}
