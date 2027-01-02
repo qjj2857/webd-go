@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"software.sslmate.com/src/go-pkcs12"
 )
 
 func TestAccessURLsUsesHTTPSForProtocolMode(t *testing.T) {
@@ -105,5 +107,24 @@ func TestManualCertificateBundleExport(t *testing.T) {
 	}
 	if got := pairedKeyPath(filepath.Join(dir, "dav.example.com.crt.pem")); got != filepath.Join(dir, "dav.example.com.key.pem") {
 		t.Fatalf("paired key path = %s", got)
+	}
+}
+
+func TestBuildPKCS12(t *testing.T) {
+	pair := testPair(t, 30)
+	bundle := certificateBundle{Chain: pair.Certificate, Key: pair.PrivateKey, Source: "test"}
+	data, err := buildPKCS12(bundle, "test-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, cert, cas, err := pkcs12.DecodeChain(data, "test-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key == nil || cert == nil || cert.Subject.CommonName != "" || len(cert.DNSNames) != 2 {
+		t.Fatalf("decoded pkcs12 cert=%+v cas=%d", cert, len(cas))
+	}
+	if _, _, _, err := pkcs12.DecodeChain(data, "wrong-pass"); err == nil {
+		t.Fatal("wrong password decoded PKCS#12")
 	}
 }

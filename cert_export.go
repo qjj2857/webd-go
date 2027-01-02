@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"software.sslmate.com/src/go-pkcs12"
 )
 
 func exportedCertificatePaths(cfg *Config) (cert, key string) {
@@ -115,6 +117,34 @@ func loadCertificateBundle(cfg *Config) (certificateBundle, error) {
 		return certificateBundle{}, fmt.Errorf("证书与私钥不匹配: %w", err)
 	}
 	return certificateBundle{Chain: chain, Key: key, Source: "手动证书"}, nil
+}
+
+func buildPKCS12(bundle certificateBundle, password string) ([]byte, error) {
+	pair, err := tls.X509KeyPair(bundle.Chain, bundle.Key)
+	if err != nil {
+		return nil, fmt.Errorf("证书与私钥不匹配: %w", err)
+	}
+	var certs []*x509.Certificate
+	rest := bundle.Chain
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("解析证书链失败: %w", err)
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("证书链中没有有效证书")
+	}
+	return pkcs12.Modern2023.Encode(pair.PrivateKey, certs[0], certs[1:], password)
 }
 
 func (b certificateBundle) leaf() (*x509.Certificate, error) {

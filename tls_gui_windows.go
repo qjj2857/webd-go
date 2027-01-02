@@ -65,6 +65,7 @@ const (
 	idTLSCredentialStatus = 4017
 	idTLSDAVListen        = 4018
 	idTLSExport           = 4019
+	idTLSExportP12        = 4020
 )
 
 const (
@@ -269,7 +270,7 @@ func tlsPaint(hwnd uintptr) {
 		guiText(hdc, tlsStatusText, sr(tlsFieldX, 591, tlsFieldW, 13), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtEndEllipsis|dtNoPrefix)
 	}
 
-	guiText(hdc, "保存后需重启生效", sr(28, 614, 360, 32), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
+	guiText(hdc, "保存后需重启生效", sr(28, 614, 260, 32), tlsFontSmall, colMuted, dtSingleLine|dtVCenter|dtNoPrefix)
 
 	procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 }
@@ -310,7 +311,11 @@ func tlsDrawButton(dis *drawItemStructTLS) {
 	case idTLSExport:
 		guiFill(dis.HDC, r, colBg)
 		guiRoundFill(dis.HDC, r, s(10), colCard, colBorder)
-		guiText(dis.HDC, "导出证书/私钥", r, tlsFontBtn, colAccentD, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+		guiText(dis.HDC, "导出 PEM", r, tlsFontBtn, colAccentD, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
+	case idTLSExportP12:
+		guiFill(dis.HDC, r, colBg)
+		guiRoundFill(dis.HDC, r, s(10), colCard, colBorder)
+		guiText(dis.HDC, "导出 P12", r, tlsFontBtn, colAccentD, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
 	}
 }
 
@@ -365,6 +370,16 @@ func tlsGuiWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			}
 			if certPath != "" {
 				msg := "已导出当前证书和私钥：\n\n证书链：" + certPath + "\n私钥：" + keyPath + "\n\n请妥善保管私钥，不要发送给不可信的人。"
+				procMessageBox.Call(hwnd, uintptr(unsafe.Pointer(utf16(msg))), uintptr(unsafe.Pointer(utf16("导出成功"))), 0x40)
+			}
+		case idTLSExportP12:
+			p12Path, err := tlsExportCurrentPKCS12(hwnd)
+			if err != nil {
+				procMessageBox.Call(hwnd, uintptr(unsafe.Pointer(utf16("导出 PKCS#12 失败：\n"+err.Error()))), uintptr(unsafe.Pointer(utf16("导出 P12"))), 0x10)
+				return 0
+			}
+			if p12Path != "" {
+				msg := "已导出 PKCS#12 文件：\n\n" + p12Path + "\n\n请使用刚才设置的密码导入，并妥善保管该文件。"
 				procMessageBox.Call(hwnd, uintptr(unsafe.Pointer(utf16(msg))), uintptr(unsafe.Pointer(utf16("导出成功"))), 0x40)
 			}
 		case idTLSCancel:
@@ -445,7 +460,8 @@ func guiTLSConfigDialog() {
 		tlsStatusText = "当前使用进程环境变量中的 AliDNS 凭据；填写后可改用 DPAPI 保存。"
 	}
 
-	tlsButtonModern(hwnd, idTLSExport, "导出证书/私钥", 420, 614, 160, 32, tlsFontBtn)
+	tlsButtonModern(hwnd, idTLSExport, "导出 PEM", 316, 614, 118, 32, tlsFontBtn)
+	tlsButtonModern(hwnd, idTLSExportP12, "导出 P12", 440, 614, 118, 32, tlsFontBtn)
 	tlsButtonModern(hwnd, idTLSCancel, "取消", 596, 614, 100, 32, tlsFontBtn)
 	tlsButtonModern(hwnd, idTLSSave, "保存配置", 708, 614, 148, 32, tlsFontBtn)
 	guiLoadTLSControls()
