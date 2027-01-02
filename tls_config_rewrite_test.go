@@ -66,3 +66,41 @@ func TestValidateProtocolRejectsMixedCertificateModes(t *testing.T) {
 		t.Fatal("mixed manual TLS and ACME accepted")
 	}
 }
+
+func TestPrepareTLSConfigForSaveDropsLegacySettings(t *testing.T) {
+	httpsCfg := &Config{
+		Protocol: "https", Listen: []string{"0.0.0.0:8443"},
+		WebDAV: true, WebDAVHosts: []string{"dav.example.com"},
+		WebDAVListen: []string{"0.0.0.0:9193"},
+		ACMEDomains:  []string{"dav.example.com"}, ACMEEmail: "ops@example.com", ACMEAgree: true,
+	}
+	prepareTLSConfigForSave(httpsCfg)
+	if len(httpsCfg.WebDAVListen) != 0 {
+		t.Fatalf("HTTPS kept legacy WebDAV listener: %v", httpsCfg.WebDAVListen)
+	}
+	if err := validateProtocol(httpsCfg); err != nil {
+		t.Fatalf("HTTPS config should validate after normalization: %v", err)
+	}
+
+	httpCfg := &Config{
+		Protocol: "http", Listen: []string{"0.0.0.0:8080"}, WebDAV: true,
+		WebDAVListen: []string{"0.0.0.0:9193"},
+		ACMEDomains:  []string{"dav.example.com"}, ACMEEmail: "ops@example.com",
+		ACMEStaging: true, ACMEAgree: true,
+		WebDAVTLSCert: "cert.pem", WebDAVTLSKey: "key.pem",
+	}
+	prepareTLSConfigForSave(httpCfg)
+	if len(httpCfg.WebDAVListen) != 0 || len(httpCfg.ACMEDomains) != 0 || httpCfg.ACMEEmail != "" ||
+		httpCfg.ACMEStaging || httpCfg.ACMEAgree || httpCfg.WebDAVTLSCert != "" || httpCfg.WebDAVTLSKey != "" {
+		t.Fatalf("HTTP kept TLS-only settings: %+v", httpCfg)
+	}
+	if err := validateProtocol(httpCfg); err != nil {
+		t.Fatalf("HTTP config should validate after normalization: %v", err)
+	}
+
+	compatCfg := &Config{Protocol: "", Listen: []string{"0.0.0.0:9192"}, WebDAV: true, WebDAVListen: []string{"0.0.0.0:9193"}}
+	prepareTLSConfigForSave(compatCfg)
+	if len(compatCfg.WebDAVListen) != 1 {
+		t.Fatalf("compat mode lost WebDAV listener: %v", compatCfg.WebDAVListen)
+	}
+}

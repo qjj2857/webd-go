@@ -11,36 +11,36 @@ func validateProtocol(cfg *Config) error {
 		return nil
 	}
 	if cfg.Protocol != "http" && cfg.Protocol != "https" {
-		return errors.New("Webd.Protocol must be http or https")
+		return errors.New("Webd.Protocol 必须是 http 或 https")
 	}
 	if cfg.Protocol == "http" {
 		if len(cfg.ACMEDomains) > 0 || cfg.WebDAVTLSCert != "" || cfg.WebDAVTLSKey != "" {
-			return errors.New("HTTP protocol cannot be combined with TLS certificate configuration")
+			return errors.New("HTTP 明文模式不能同时配置 TLS 证书或 ACME")
 		}
 		return nil
 	}
 	if len(cfg.WebDAVListen) > 0 {
-		return errors.New("protocol mode uses Webd.Listen for web and WebDAV; remove Webd.WebDAV.Listen")
+		return errors.New("统一协议模式使用 Webd.Listen 同时提供网页和 WebDAV，请删除 Webd.WebDAV.Listen（在 TLS 配置窗口保存会自动清理旧监听项）")
 	}
 	if cfg.WebDAV && len(cfg.WebDAVHosts) == 0 {
-		return errors.New("protocol mode with WebDAV requires Webd.WebDAV.Host")
+		return errors.New("统一协议模式启用 WebDAV 时必须配置 Webd.WebDAV.Host")
 	}
 	if (cfg.WebDAVTLSCert == "") != (cfg.WebDAVTLSKey == "") {
-		return errors.New("Webd.WebDAV.TLSCert and TLSKey must be configured together")
+		return errors.New("Webd.WebDAV.TLSCert 和 Webd.WebDAV.TLSKey 必须同时配置")
 	}
 	if cfg.WebDAVTLSCert != "" && len(cfg.ACMEDomains) > 0 {
-		return errors.New("choose either manual TLS or ACME")
+		return errors.New("手动证书与 ACME 自动证书只能二选一")
 	}
 	if cfg.WebDAVTLSCert == "" {
 		if len(cfg.ACMEDomains) == 0 {
-			return errors.New("HTTPS protocol requires Webd.ACME.Domains or paired manual certificate files")
+			return errors.New("HTTPS 模式需要配置 Webd.ACME.Domains，或同时配置手动证书和私钥")
 		}
 		if err := validateACME(cfg); err != nil {
 			return err
 		}
 		for _, host := range cfg.WebDAVHosts {
 			if !acmeCoversHost(cfg.ACMEDomains, host) {
-				return errors.New("ACME certificate domains must cover every Webd.WebDAV.Host")
+				return errors.New("ACME 证书域名必须覆盖每个 Webd.WebDAV.Host")
 			}
 		}
 	}

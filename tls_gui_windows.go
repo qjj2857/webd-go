@@ -526,6 +526,7 @@ func guiSaveTLSConfig() error {
 	agree, _, _ := tlsSendProc.Call(tlsGuiControls[idTLSAgree], bmGetCheckTLS, 0, 0)
 	cfg.ACMEStaging = stage != 0
 	cfg.ACMEAgree = agree != 0
+	prepareTLSConfigForSave(&cfg)
 	if err := validateProtocol(&cfg); err != nil {
 		return err
 	}

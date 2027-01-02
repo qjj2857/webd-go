@@ -41,6 +41,24 @@ func splitConfigList(v string) []string {
 	return out
 }
 
+// prepareTLSConfigForSave removes settings that are not used by the selected
+// protocol mode. In unified protocol mode Webd.Listen serves both the web UI
+// and WebDAV, so a legacy Webd.WebDAV.Listen left in the GUI must not block
+// saving. Plain HTTP cannot carry certificate/ACME settings.
+func prepareTLSConfigForSave(cfg *Config) {
+	if cfg.Protocol != "" {
+		cfg.WebDAVListen = nil
+	}
+	if cfg.Protocol == "http" {
+		cfg.ACMEDomains = nil
+		cfg.ACMEEmail = ""
+		cfg.ACMEStaging = false
+		cfg.ACMEAgree = false
+		cfg.WebDAVTLSCert = ""
+		cfg.WebDAVTLSKey = ""
+	}
+}
+
 func rewriteTLSConfig(old []byte, cfg *Config) []byte {
 	var kept []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(old), "\r\n", "\n"), "\n") {
