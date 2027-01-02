@@ -14,12 +14,16 @@ import (
 const (
 	certWaitClass    = "WebdGoCertWaitClass"
 	idCertWaitCancel = 9101
+	idCertWaitRetry  = 9102
 )
 
 var (
-	certWaitWindow uintptr
-	certWaitCancel bool
-	certWaitProcCb = syscall.NewCallback(certWaitWndProc)
+	certWaitWindow         uintptr
+	certWaitCancel         bool
+	certWaitRetryRequested bool
+	certWaitProcCb         = syscall.NewCallback(certWaitWndProc)
+	procEnableWindow       = user32.NewProc("EnableWindow")
+	procSetWindowText      = user32.NewProc("SetWindowTextW")
 )
 
 func issueInitialCertificateStartup(m *certManager) error {
@@ -40,9 +44,15 @@ func certWaitWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		procDestroyWin.Call(hwnd)
 		return 0
 	case 0x0111: // WM_COMMAND
-		if int(wParam&0xffff) == idCertWaitCancel {
+		switch int(wParam & 0xffff) {
+		case idCertWaitCancel:
 			certWaitCancel = true
 			procDestroyWin.Call(hwnd)
+		case idCertWaitRetry:
+			certWaitRetryRequested = true
+			if lParam != 0 {
+				procEnableWindow.Call(lParam, 0)
+			}
 		}
 		return 0
 	case 0x0002: // WM_DESTROY
@@ -72,7 +82,7 @@ func showCertWaitDialog(m *certManager) error {
 	}
 	procRegister.Call(uintptr(unsafe.Pointer(&class)))
 	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsVisible)
-	wr := rect{0, 0, s(540), s(230)}
+	wr := rect{0, 0, s(560), s(270)}
 	procAdjustRect.Call(uintptr(unsafe.Pointer(&wr)), style, 0, 0)
 	owl, oht := wr.R-wr.L, wr.B-wr.T
 	var wa rect
@@ -87,7 +97,7 @@ func showCertWaitDialog(m *certManager) error {
 	x, y := wa.L+(workW-owl)/2, wa.T+(workH-oht)/2
 	hwnd, _, _ := procCreateWin.Call(0,
 		uintptr(unsafe.Pointer(utf16(certWaitClass))),
-		uintptr(unsafe.Pointer(utf16("webd-go - 正在申请 HTTPS 证书"))),
+		uintptr(unsafe.Pointer(utf16("webd-go - HTTPS 证书申请"))),
 		style, uintptr(x), uintptr(y), uintptr(owl), uintptr(oht), 0, 0, inst, 0)
 	if hwnd == 0 {
 		dlog("certificate wait: failed to create progress window")
@@ -96,7 +106,8 @@ func showCertWaitDialog(m *certManager) error {
 	dlog("certificate wait: progress window opened")
 	certWaitWindow = hwnd
 	certWaitCancel = false
-	label := "正在向 Let's Encrypt 申请 HTTPS 证书...\r\n\r\n" +
+	certWaitRetryRequested = false
+	baseLabel := "正在向 Let's Encrypt 申请 HTTPS 证书...\r\n\r\n" +
 		"首次申请可能需要 1–3 分钟；网络超时会自动重试。\r\n" +
 		"如果长时间没有响应，可以点击下方按钮取消并退出程序，\r\n" +
 		"退出后 EXE 文件即可正常替换。"
@@ -104,25 +115,38 @@ func showCertWaitDialog(m *certManager) error {
 	btnFont := guiMakeFont(13, 600)
 	static, _, _ := procCreateWin.Call(0,
 		uintptr(unsafe.Pointer(utf16("STATIC"))),
-		uintptr(unsafe.Pointer(utf16(label))),
+		uintptr(unsafe.Pointer(utf16(baseLabel))),
 		uintptr(wsChildTLS|wsVisibleTLS),
-		uintptr(s(26)), uintptr(s(22)), uintptr(s(488)), uintptr(s(120)),
+		uintptr(s(26)), uintptr(s(20)), uintptr(s(508)), uintptr(s(150)),
 		hwnd, 0, inst, 0)
 	tlsSendProc.Call(static, wmSetFontTLS, font, 1)
-	btn, _, _ := procCreateWin.Call(0,
+	retryBtn, _, _ := procCreateWin.Call(0,
 		uintptr(unsafe.Pointer(utf16("BUTTON"))),
-		uintptr(unsafe.Pointer(utf16("取消并退出"))),
+		uintptr(unsafe.Pointer(utf16("重试申请"))),
 		uintptr(wsChildTLS|wsVisibleTLS|wsTabStopTLS|bsPushButtonTLS),
-		uintptr(s(392)), uintptr(s(158)), uintptr(s(130)), uintptr(s(32)),
+		uintptr(s(248)), uintptr(s(198)), uintptr(s(130)), uintptr(s(32)),
+		hwnd, uintptr(idCertWaitRetry), inst, 0)
+	tlsSendProc.Call(retryBtn, wmSetFontTLS, btnFont, 1)
+	procEnableWindow.Call(retryBtn, 0)
+	cancelBtn, _, _ := procCreateWin.Call(0,
+		uintptr(unsafe.Pointer(utf16("BUTTON"))),
+		uintptr(unsafe.Pointer(utf16("退出"))),
+		uintptr(wsChildTLS|wsVisibleTLS|wsTabStopTLS|bsPushButtonTLS),
+		uintptr(s(392)), uintptr(s(198)), uintptr(s(130)), uintptr(s(32)),
 		hwnd, uintptr(idCertWaitCancel), inst, 0)
-	tlsSendProc.Call(btn, wmSetFontTLS, btnFont, 1)
+	tlsSendProc.Call(cancelBtn, wmSetFontTLS, btnFont, 1)
 	procShowWin.Call(hwnd, swShowNormal)
 	procUpdateWin.Call(hwnd)
 	procSetFgWin.Call(hwnd)
-	procSetFocus.Call(btn)
+	procSetFocus.Call(cancelBtn)
 
 	done := make(chan error, 1)
-	go func() { done <- issueInitialCertificate(m, nil) }()
+	startAttempt := func() {
+		procEnableWindow.Call(retryBtn, 0)
+		procSetWindowText.Call(static, uintptr(unsafe.Pointer(utf16(baseLabel))))
+		go func() { done <- issueInitialCertificate(m, nil) }()
+	}
+	startAttempt()
 	var msg msg
 	for {
 		for {
@@ -135,16 +159,28 @@ func showCertWaitDialog(m *certManager) error {
 		}
 		select {
 		case err := <-done:
-			if certWaitWindow != 0 {
-				procDestroyWin.Call(certWaitWindow)
+			if err == nil {
+				if certWaitWindow != 0 {
+					procDestroyWin.Call(certWaitWindow)
+				}
+				return nil
 			}
-			return err
+			text := "HTTPS 证书申请失败：\r\n\r\n" + err.Error() +
+				"\r\n\r\n可以检查网络或代理后点击“重试申请”，或点击“退出”关闭程序。"
+			procSetWindowText.Call(static, uintptr(unsafe.Pointer(utf16(text))))
+			procEnableWindow.Call(retryBtn, 1)
+			procSetFocus.Call(retryBtn)
+			dlog("certificate wait: issuance failed, user may retry: %v", err)
 		default:
 			if certWaitCancel || certWaitWindow == 0 {
 				if certWaitWindow != 0 {
 					procDestroyWin.Call(certWaitWindow)
 				}
 				os.Exit(0)
+			}
+			if certWaitRetryRequested {
+				certWaitRetryRequested = false
+				startAttempt()
 			}
 			time.Sleep(40 * time.Millisecond)
 		}
