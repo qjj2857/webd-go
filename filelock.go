@@ -47,7 +47,8 @@ func commonLockPath(a, b string) string {
 }
 func conflicts(a, b *fileLockRequest) bool { return pathsOverlap(a.key, b.key) && (a.write || b.write) }
 func (t *fileLockTable) grant() {
-	for i, r := range t.waiting {
+	for i := 0; i < len(t.waiting); i++ {
+		r := t.waiting[i]
 		blocked := false
 		for _, a := range t.active {
 			if conflicts(r, a) {
@@ -94,7 +95,7 @@ func (t *fileLockTable) lock(path string, write bool) func() {
 }
 func (s *Server) lockFile(path string, write bool) func() { return s.fileLocks.lock(path, write) }
 func fileETag(st os.FileInfo) string {
-	return fmt.Sprintf("\"%x-%x\"", st.ModTime().UnixNano(), st.Size())
+	return fmt.Sprintf(`"%x%x"`, st.ModTime().UnixNano(), st.Size())
 }
 func preconditionsOK(headers http.Header, path string) (bool, error) {
 	match, none := headers.Get("If-Match"), headers.Get("If-None-Match")
@@ -107,7 +108,7 @@ func preconditionsOK(headers http.Header, path string) (bool, error) {
 	if exists {
 		tag = fileETag(st)
 	}
-	if match != "" && match != "*" && !etagListMatches(match, tag) || match == "*" && !exists || none == "*" && exists || none != "" && none != "*" && etagListMatches(none, tag) {
+	if match != "" && match != "*" && !etagListMatches(match, tag, false) || match == "*" && !exists || none == "*" && exists || none != "" && none != "*" && etagListMatches(none, tag, true) {
 		return false, nil
 	}
 	return true, nil
@@ -124,10 +125,13 @@ func checkWritePreconditions(w http.ResponseWriter, r *http.Request, path string
 	}
 	return true
 }
-func etagListMatches(header, tag string) bool {
+func etagListMatches(header, tag string, weak bool) bool {
+	if tag == "" {
+		return false
+	}
 	for _, v := range strings.Split(header, ",") {
 		v = strings.TrimSpace(v)
-		if v == "*" || v == tag || strings.TrimPrefix(v, "W/") == tag {
+		if v == tag || weak && strings.TrimPrefix(v, "W/") == tag {
 			return true
 		}
 	}

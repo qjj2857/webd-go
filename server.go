@@ -1080,8 +1080,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full string) {
-	unlock := s.lockFile(full, false)
-	defer unlock()
+	// handleDownload holds the read lock, including while a writer is queued.
 	if !isTextExt(rel) {
 		httpErr(w, 415, "not a text file")
 		return
@@ -1211,10 +1210,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		encName = r.URL.Query().Get("enc")
 	}
 	editorSave := encName != ""
-	targetExists := false
-	if _, err := os.Lstat(full); err == nil {
-		targetExists = true
+	initial, statErr := os.Lstat(full)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		internalErr(w, "inspect upload target", statErr)
+		return
 	}
+	targetExists := initial != nil
 	// Uploads directly into the share root are refused unless explicitly
 	// allowed. This catches curl with hash-route URLs
 	// (http://host:9212/#/dir/ silently becomes PUT /file). Editor saves
@@ -1304,8 +1305,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_, werr = io.CopyN(tmp, src, offset)
 			src.Close()
-			readUnlock()
 		}
+		readUnlock()
 	}
 	if werr == nil {
 		_, werr = io.Copy(tmp, body)
@@ -1334,6 +1335,18 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	defer fileUnlock()
 	if !checkWritePreconditions(w, r, full) {
 		_ = os.Remove(tmpName)
+		return
+	}
+	current, statErr := os.Lstat(full)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		_ = os.Remove(tmpName)
+		internalErr(w, "inspect upload target", statErr)
+		return
+	}
+	// The upload body can take minutes. Do not publish over a new or replaced target.
+	if (current != nil) != targetExists || targetExists && (!os.SameFile(initial, current) || fileETag(initial) != fileETag(current)) {
+		_ = os.Remove(tmpName)
+		httpErr(w, 409, "upload target changed during transfer")
 		return
 	}
 	tmpInfo, quotaErr := os.Stat(tmpName)

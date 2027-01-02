@@ -167,6 +167,45 @@ func TestWritePreconditions(t *testing.T) {
 		t.Fatalf("If-None-Match wildcard accepted: %v %v", ok, e)
 	}
 }
+
+type duringUpload struct {
+	Reader     *strings.Reader
+	beforeRead func()
+}
+
+func (r duringUpload) Read(b []byte) (int, error) { r.beforeRead(); return r.Reader.Read(b) }
+func TestCreateDuringUpload(t *testing.T) {
+	root := t.TempDir()
+	s := newServer(&Config{Root: root, AllowRootUpload: true, Users: []User{{Name: "u", Pass: "pw", Perms: PermU | PermL | PermR}}})
+	p := filepath.Join(root, "f.txt")
+	req := httptest.NewRequest("PUT", "/f.txt", duringUpload{strings.NewReader("mine"), func() {
+		if err := os.WriteFile(p, []byte("other"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	req.SetBasicAuth("u", "pw")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if b, err := os.ReadFile(p); err != nil || string(b) != "other" || w.Code != 409 {
+		t.Fatalf("%d: %q %v", w.Code, b, err)
+	}
+}
+func TestQueuedReadersAndWriter(t *testing.T) {
+	var table fileLockTable
+	for _, write := range []bool{false, false, false, true, false} {
+		table.waiting = append(table.waiting, &fileLockRequest{key: "dir", write: write, ready: make(chan struct{})})
+	}
+	for _, n := range []int{3, 1, 1} {
+		table.grant()
+		if len(table.active) != n {
+			t.Fatalf("granted %d, want %d", len(table.active), n)
+		}
+		table.active = nil
+	}
+	if len(table.waiting) != 0 {
+		t.Fatal("stranded waiter")
+	}
+}
 func TestWebDAVRejectsStaleETag(t *testing.T) {
 	root := t.TempDir()
 	s := newServer(&Config{Root: root, AllowRootUpload: true, Users: []User{{Name: "u", Pass: "pw", Perms: PermR | PermL | PermU}}})
@@ -180,6 +219,19 @@ func TestWebDAVRejectsStaleETag(t *testing.T) {
 	tag := w.Header().Get("ETag")
 	if tag == "" {
 		t.Fatal("GET omitted ETag")
+	}
+	for _, tc := range []struct {
+		header, value string
+		ok            bool
+	}{{"If-Match", "W/" + tag, false}, {"If-None-Match", "W/" + tag, false}, {"If-Match", tag, true}} {
+		req := httptest.NewRequest("PUT", "/f.txt", strings.NewReader("new data"))
+		req.SetBasicAuth("u", "pw")
+		req.Header.Set(tc.header, tc.value)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if tc.ok && rec.Code/100 != 2 || !tc.ok && rec.Code != 412 {
+			t.Fatalf("%s %s: %d %s", tc.header, tc.value, rec.Code, rec.Body)
+		}
 	}
 	_ = os.WriteFile(p, []byte("external-change"), 0600)
 	r = httptest.NewRequest("PUT", "/f.txt", strings.NewReader("stale-write"))
