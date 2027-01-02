@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 const windowsServiceName = "WebdGo"
@@ -57,9 +59,28 @@ func serviceImagePath(config string) (string, error) {
 		parts = append(parts, "-c", c)
 	}
 	for i := range parts {
-		parts[i] = `"` + strings.ReplaceAll(parts[i], `"`, `\"`) + `"`
+		parts[i] = syscall.EscapeArg(parts[i])
 	}
 	return strings.Join(parts, " "), nil
+}
+func updateExistingService(s *mgr.Service, c mgr.Config) error {
+	name, e := windows.UTF16PtrFromString(c.DisplayName)
+	if e != nil {
+		return e
+	}
+	desc, e := windows.UTF16PtrFromString(c.Description)
+	if e != nil {
+		return e
+	}
+	path, e := windows.UTF16PtrFromString(c.BinaryPathName)
+	if e != nil {
+		return e
+	}
+	if e = windows.ChangeServiceConfig(s.Handle, c.ServiceType, c.StartType, c.ErrorControl, path, nil, nil, nil, nil, nil, name); e != nil {
+		return e
+	}
+	description := windows.SERVICE_DESCRIPTION{Description: desc}
+	return windows.ChangeServiceConfig2(s.Handle, windows.SERVICE_CONFIG_DESCRIPTION, (*byte)(unsafe.Pointer(&description)))
 }
 func runServiceCommand(c serviceCommand) error {
 	m, e := mgr.Connect()
@@ -87,16 +108,7 @@ func runServiceCommand(c serviceCommand) error {
 		cfg := mgr.Config{DisplayName: "webd-go 文件服务", Description: "webd-go 网页与 WebDAV 文件服务", StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal, BinaryPathName: image, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS}
 		if e == nil {
 			defer s.Close()
-			oldCfg, ce := s.Config()
-			if ce != nil {
-				return ce
-			}
-			cfg.ServiceStartName = oldCfg.ServiceStartName
-			cfg.Password = oldCfg.Password
-			cfg.Dependencies = oldCfg.Dependencies
-			cfg.LoadOrderGroup = oldCfg.LoadOrderGroup
-			cfg.SidType = oldCfg.SidType
-			return s.UpdateConfig(cfg)
+			return updateExistingService(s, cfg)
 		}
 		if !errors.Is(e, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 			return e
@@ -113,47 +125,104 @@ func runServiceCommand(c serviceCommand) error {
 	defer s.Close()
 	switch c.action {
 	case "service-uninstall":
+		if e = stopService(s, 30*time.Second); e != nil {
+			return e
+		}
+		return s.Delete()
+	case "service-start":
 		st, er := s.Query()
 		if er != nil {
 			return er
 		}
-		if st.State != svc.Stopped {
-			_, er = s.Control(svc.Stop)
-			if er != nil && !errors.Is(er, windows.ERROR_SERVICE_NOT_ACTIVE) {
+		if st.State == svc.Running {
+			return nil
+		}
+		if st.State != svc.StartPending {
+			if er = s.Start(); er != nil {
 				return er
 			}
-			deadline := time.Now().Add(30 * time.Second)
-			for st.State != svc.Stopped && time.Now().Before(deadline) {
-				time.Sleep(250 * time.Millisecond)
-				st, er = s.Query()
-				if er != nil {
-					return er
-				}
-			}
-			if st.State != svc.Stopped {
-				return errors.New("service did not stop within 30 seconds")
-			}
 		}
-		return s.Delete()
-	case "service-start":
-		return s.Start()
+		return waitServiceState(s, svc.Running, 30*time.Second)
 	case "service-stop":
-		_, e = s.Control(svc.Stop)
-		return e
+		return stopService(s, 30*time.Second)
 	}
 	return errors.New("unknown service command")
 }
 
 type webdService struct{}
 
-func (webdService) Execute(a []string, r <-chan svc.ChangeRequest, out chan<- svc.Status) (bool, uint32) {
-	stop := make(chan struct{})
+func parseSCMConfigArgs(a []string) (string, error) {
+	if len(a) == 0 {
+		return "", errors.New("missing SCM service name")
+	}
+	if a[0] != windowsServiceName {
+		return "", fmt.Errorf("unexpected SCM service %q", a[0])
+	}
 	cfg := ""
-	for i := 1; i+1 < len(a); i++ {
-		if a[i] == "-c" {
+	for i := 1; i < len(a); i++ {
+		switch a[i] {
+		case "-service-run":
+			if i != 1 {
+				return "", errors.New("unexpected service mode argument")
+			}
+		case "-c":
+			if cfg != "" || i+1 >= len(a) || a[i+1] == "" {
+				return "", errors.New("service -c requires one config path")
+			}
 			cfg = a[i+1]
+			i++
+		default:
+			return "", fmt.Errorf("unexpected SCM argument %q", a[i])
 		}
 	}
+	return cfg, nil
+}
+func stopService(s *mgr.Service, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st, e := s.Query()
+		if e != nil {
+			return e
+		}
+		switch st.State {
+		case svc.Stopped:
+			return nil
+		case svc.StopPending:
+		case svc.StartPending:
+		case svc.Running:
+			_, e = s.Control(svc.Stop)
+			if e != nil && !errors.Is(e, windows.ERROR_SERVICE_NOT_ACTIVE) && !errors.Is(e, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+				return e
+			}
+		default:
+			return fmt.Errorf("cannot stop service in state %v", st.State)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("service did not stop within %s", timeout)
+}
+func waitServiceState(s *mgr.Service, want svc.State, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st, e := s.Query()
+		if e != nil {
+			return e
+		}
+		if st.State == want {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("service did not reach %v within %s", want, timeout)
+}
+func (webdService) Execute(a []string, r <-chan svc.ChangeRequest, out chan<- svc.Status) (bool, uint32) {
+	stop := make(chan struct{})
+	cfg, parseErr := parseSCMConfigArgs(a)
+	if parseErr != nil {
+		out <- svc.Status{State: svc.Stopped, Win32ExitCode: 87}
+		return false, 87
+	}
+	out <- svc.Status{State: svc.StartPending, WaitHint: 30000, CheckPoint: 1}
 	done := make(chan error, 1)
 	ready := make(chan error, 1)
 	go func() { err := runServiceServer(cfg, stop, ready); done <- err }()
@@ -177,9 +246,22 @@ func (webdService) Execute(a []string, r <-chan svc.ChangeRequest, out chan<- sv
 			if req.Cmd == svc.Interrogate {
 				out <- req.CurrentStatus
 			} else if req.Cmd == svc.Stop || req.Cmd == svc.Shutdown {
-				out <- svc.Status{State: svc.StopPending, WaitHint: 15000}
+				out <- svc.Status{State: svc.StopPending, WaitHint: 30000, CheckPoint: 1}
 				close(stop)
-				err := <-done
+				ticker := time.NewTicker(5 * time.Second)
+				checkpoint := uint32(1)
+				var err error
+				waiting := true
+				for waiting {
+					select {
+					case err = <-done:
+						waiting = false
+					case <-ticker.C:
+						checkpoint++
+						out <- svc.Status{State: svc.StopPending, WaitHint: 30000, CheckPoint: checkpoint}
+					}
+				}
+				ticker.Stop()
 				out <- svc.Status{State: svc.Stopped}
 				if err != nil {
 					return false, 1

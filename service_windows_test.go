@@ -7,6 +7,19 @@ import (
 	"testing"
 )
 
+func TestParseSCMConfigArgs(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+		bad  bool
+	}{{[]string{"WebdGo", "-service-run", "-c", `C:\web\web-go.conf`}, `C:\web\web-go.conf`, false}, {[]string{"WebdGo", "-service-run"}, "", false}, {[]string{"Other", "-c", "x"}, "", true}, {[]string{"WebdGo", "-service-run", "-c"}, "", true}, {[]string{"WebdGo", "-service-run", "-x"}, "", true}, {[]string{"WebdGo", "-service-run", "-c", "a", "-c", "b"}, "", true}} {
+		got, e := parseSCMConfigArgs(tc.args)
+		if (e != nil) != tc.bad || got != tc.want {
+			t.Errorf("%q => %q, %v", tc.args, got, e)
+		}
+	}
+}
+
 func TestParseServiceArgs(t *testing.T) {
 	for _, tc := range []struct {
 		args           []string
@@ -19,11 +32,11 @@ func TestParseServiceArgs(t *testing.T) {
 			t.Errorf("%v -> %#v %v %v", tc.args, got, known, err)
 		}
 	}
-	path, err := serviceImagePath(`C:\\webd\\webd.conf`)
+	path, err := serviceImagePath(`C:\Program Files\webd\web-go.conf`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(path, `"-c" "C:\webd\webd.conf"`) {
+	if !strings.Contains(path, `-service-run -c "C:\Program Files\webd\web-go.conf"`) {
 		t.Fatalf("image path %q", path)
 	}
 }
