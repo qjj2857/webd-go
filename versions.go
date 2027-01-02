@@ -268,7 +268,14 @@ func (s *Server) handleVersions(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 403, "no read permission")
 		return
 	}
-	items, err := s.listVersions(user, r.URL.Query().Get("path"), perm)
+	virtual := r.URL.Query().Get("path")
+	p, code := s.resolveUserPathInfo(user, virtual, perm)
+	if code != 0 || !p.perms.Has(PermR) {
+		httpErr(w, 403, "no read permission")
+		return
+	}
+	s.auditPrivateRead(user, "web", p, clientIP(r))
+	items, err := s.listVersions(user, virtual, perm)
 	if err != nil {
 		httpErr(w, 400, err.Error())
 		return
@@ -356,7 +363,7 @@ func (s *Server) handleVersionRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, code := s.resolveUserPathInfo(user, in.Path, perm)
-	if code != 0 || !p.perms.Has(PermU) || p.rel == "" {
+	if code != 0 || !p.perms.Has(PermU) || !p.perms.Has(PermR) || p.shareRel == "" {
 		httpErr(w, 403, "no write permission")
 		return
 	}

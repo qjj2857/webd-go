@@ -61,7 +61,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	for _, g := range live.grants {
 		grants = append(grants, map[string]string{"share": g.Share, "subject": g.Subject, "perms": g.Perms.String()})
 	}
-	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "config_version": version})
+	writeJSON(w, 200, map[string]any{"users": users, "groups": groups, "group_members": live.groups, "shares": shares, "grants": grants, "admins": live.admins, "webdav": s.cfg.WebDAV, "webdav_listen": s.cfg.WebDAVListen, "version_days": live.versionDays, "private": live.private, "config_version": version})
 }
 func (s *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -102,6 +102,7 @@ type adminConfigInput struct {
 	Grants      []adminConfigGrant  `json:"grants"`
 	Admins      []string            `json:"admins"`
 	VersionDays map[string]int      `json:"version_days"`
+	Private     *bool               `json:"private"`
 }
 
 func (s *Server) configVersion() (string, error) {
@@ -149,6 +150,10 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	if err = dec.Decode(&trailing); err != io.EOF {
 		httpErr(w, 400, "config body must contain one JSON object")
 		return
+	}
+	if in.Private == nil {
+		enabled := s.liveCfg().private
+		in.Private = &enabled
 	}
 	if in.VersionDays == nil {
 		in.VersionDays = cloneIntMap(s.liveCfg().versionDays)
@@ -279,7 +284,7 @@ func validateAdminInput(in adminConfigInput) error {
 	}
 	shares := map[string]bool{}
 	for _, sh := range in.Shares {
-		if !validAdminName(sh.ID) || shares[sh.ID] || strings.TrimSpace(sh.Name) == "" || sh.Root == "" || filepath.IsAbs(sh.Root) {
+		if strings.ContainsAny(sh.Name+sh.Root, "\"\r\n") || !validAdminName(sh.ID) || shares[sh.ID] || strings.TrimSpace(sh.Name) == "" || sh.Root == "" || filepath.IsAbs(sh.Root) {
 			return fmt.Errorf("invalid share %q", sh.ID)
 		}
 		clean := filepath.Clean(sh.Root)
@@ -349,7 +354,7 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 	var lines []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(old), "\r\n", "\n"), "\n") {
 		key := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") {
+		if strings.HasPrefix(key, "webd.user ") || strings.HasPrefix(key, "webd.group ") || strings.HasPrefix(key, "webd.share ") || strings.HasPrefix(key, "webd.grant ") || strings.HasPrefix(key, "webd.admin ") || strings.HasPrefix(key, "webd.versiondays ") || strings.HasPrefix(key, "webd.private ") || strings.HasPrefix(key, "webd.private\t") {
 			continue
 		}
 		lines = append(lines, line)
@@ -400,6 +405,9 @@ func rewriteAdminConfig(old []byte, in adminConfigInput) ([]byte, error) {
 		if in.VersionDays[id] > 0 {
 			lines = append(lines, fmt.Sprintf("Webd.VersionDays %s %d", quoteConfig(id), in.VersionDays[id]))
 		}
+	}
+	if in.Private != nil && *in.Private {
+		lines = append(lines, "Webd.Private true")
 	}
 	return []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"), nil
 }

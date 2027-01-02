@@ -107,8 +107,9 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 		if manager != nil {
 			tc = manager.tlsConfig()
 		}
+		handler := srv.webDAVHandler()
 		for _, spec := range cfg.WebDAVListen {
-			if err = add(spec, srv.webDAVHandler(), 120*time.Second, tc); err != nil {
+			if err = add(spec, handler, 120*time.Second, tc); err != nil {
 				break
 			}
 		}

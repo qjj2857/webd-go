@@ -153,6 +153,10 @@ func (s *Server) realWithinShare(shareRootRel, full string) bool {
 
 func (s *Server) resolveUserPathInfo(user, virtual string, base Perm) (p userPath, code int) {
 	live := s.live.Load()
+	if live != nil && live.privateRoute(virtual) != "" {
+		clean, _ := normalizeVirtualPath(virtual)
+		return s.resolvePrivatePath(user, clean, base)
+	}
 	if live == nil || len(live.shares) == 0 {
 		rel, full, code := s.resolve(virtual, base)
 		p = userPath{rel: rel, full: full, virtual: rel, shareRel: rel, perms: base}
@@ -197,6 +201,9 @@ func (s *Server) resolveUserPath(user, virtual string, base Perm) (rel string, f
 func (s *Server) effectivePerm(user string, base Perm) Perm {
 	live := s.live.Load()
 	if live == nil || len(live.shares) == 0 {
+		return base
+	}
+	if live.private && live.knownUser(user) {
 		return base
 	}
 	var all Perm

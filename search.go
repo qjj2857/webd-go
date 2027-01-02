@@ -596,7 +596,7 @@ func (idx *searchIndex) indexDirs(jobs []scanJob, initial bool) {
 		entries := make([]diskEntry, 0, len(des))
 		for _, de := range des {
 			name := de.Name()
-			if job.rel == "" && isTrash(name) {
+			if job.rel == "" && internalStore(name) {
 				continue
 			}
 			if strings.HasPrefix(name, ".webd-upload-") {
@@ -653,7 +653,7 @@ func (idx *searchIndex) refreshPathLocked(rawRel string) {
 	if rel == "" {
 		return
 	}
-	if isTrash(rel) {
+	if internalStore(rel) {
 		return
 	}
 	base := path.Base(rel)

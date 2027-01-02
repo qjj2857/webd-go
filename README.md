@@ -135,6 +135,16 @@ Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/
 .\scripts\WebDAV.ps1 Disconnect -Drive W -Server dav.example.com -Port 9213
 ```
 
+### 私人空间（默认关闭）
+
+启用前请先限制 SMB/NTFS 对共享根下 `.webd-private` 的访问，只允许服务账号和受信任的系统管理员直接访问。**网页和 WebDAV 的权限不能约束 SMB**，目录名哈希也不是加密。确认根目录没有与虚拟入口同名的目录或共享后，在配置中设置 `Webd.Private true`，也可在管理编辑器中设置 `"private": true`。
+
+- 登录用户在网页和 WebDAV 根目录看到 `/@private/`，沿用账号基础权限，可直接在个人目录内上传；访客不可访问。不能直接移入或移出公共共享。私人文件不进入公共搜索索引。
+- 管理员通过 `/@users/<用户名>/` 只读访问，仍需相应读取、列目录权限，访问记录使用 `private-read`。本人编辑仍走 `/@private/`。
+- 数据目录按用户名的 SHA-256 值分隔，首次访问时创建。关闭功能或移除账号不会删除文件。**不要把旧用户名分配给新人**，同名账号会重新关联原有文件。当前不包含私人配额和内部分享。
+
+### 操作审计
+
 管理员审计接口为 `GET /api/admin/audit?limit=100&user=alice&source=webdav&action=upload`，后台展示最近 100 条记录。记录写在运行账户用户缓存目录下 `webd-go/audit/`，单文件达到 16 MiB 后保留最多 3 个轮转文件；含用户、来源、动作、虚拟路径、UTC 时间和客户端 IP。日志目录不在共享根内，审计写入故障只记录服务器日志，不会回滚已完成的文件操作。
 
 开启 `Webd.VersionDays <共享ID或root> <保留天数>` 后，`.webd-versions` 中每个快照文件名都可直接识别 UTC 原文件修改时间、来源（`web` 或 `webdav`）、原始虚拟路径和随机版本 ID，格式为 `YYYYMMDDTHHMMSS.nnnnnnnnnZ__来源__路径__ID`。路径用 `__` 分隔目录；文件名中的 `_` 和 Windows 禁止字符使用 `%HH` 可逆编码，中文、空格保持明文。旁边的 `.json` sidecar 记录完整精度和文件大小；文件名日期是被归档文件的原始修改时间，快照创建时间另存 `created`。`GET /api/versions?path=...` 返回 `name`、`path`、`modified`、`source`、`created`、`size` 及兼容恢复用的 `id`。历史记录只在覆盖/恢复前创建，新的上传会显示其来源。

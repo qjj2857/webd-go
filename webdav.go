@@ -23,6 +23,7 @@ import (
 // applies the existing path visibility rules before dispatching RFC 4918.
 func (s *Server) webDAVHandler() http.Handler {
 	locks := webdav.NewMemLS()
+	var personal sync.Map
 	dav := &webdav.Handler{
 		FileSystem: secureDAVFS{server: s},
 		LockSystem: locks,
@@ -43,27 +44,22 @@ func (s *Server) webDAVHandler() http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if len(s.liveCfg().shares) > 0 && r.URL.Path != "/" {
-			_, sharePerm, ok := s.resolveShare(user, r.URL.Path)
-			if !ok {
+		live := s.liveCfg()
+		route := live.privateRoute(r.URL.Path)
+		if r.URL.Path != "/" {
+			up, code := s.resolveUserPathInfo(user, r.URL.Path, perm)
+			if code != 0 {
 				http.NotFound(w, r)
 				return
 			}
-			perm &= sharePerm
+			perm = up.perms
+			if route == "@users" {
+				s.auditPrivateRead(user, "webdav", up, clientIP(r))
+			}
 		}
 		if !perm.Has(PermL) && !perm.Has(PermR) {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			http.Error(w, "forbidden", 403)
 			return
-		}
-		if len(s.liveCfg().shares) == 0 {
-			pathPerm := Perm(0)
-			if perm.Has(PermS) {
-				pathPerm |= PermS
-			}
-			if _, _, code := s.resolve(r.URL.Path, pathPerm); code != 0 {
-				http.NotFound(w, r)
-				return
-			}
 		}
 		var required Perm
 		switch r.Method {
@@ -89,7 +85,7 @@ func (s *Server) webDAVHandler() http.Handler {
 			http.Error(w, "forbidden", 403)
 			return
 		}
-		shared := len(s.liveCfg().shares) > 0
+		shared := len(live.shares) > 0 || route != ""
 		if strings.Contains(r.URL.Path, "\\") || (required&(PermM|PermU) != 0 && davProtectedRoot(r.URL.Path, shared)) {
 			http.Error(w, "protected root", 403)
 			return
@@ -102,12 +98,16 @@ func (s *Server) webDAVHandler() http.Handler {
 			}
 			srcPath := strings.ToLower(path.Clean(r.URL.Path))
 			dstPath := strings.ToLower(path.Clean(dst.Path))
-			if davProtectedRoot(dst.Path, shared) || strings.HasPrefix(srcPath+"/", dstPath+"/") || strings.HasPrefix(dstPath+"/", srcPath+"/") || (shared && davShareID(dst.Path) != davShareID(r.URL.Path)) || (!shared && path.Dir(dstPath) == "/" && !s.liveCfg().allowRootUpload) {
+			if live.privateRoute(dst.Path) != route || davProtectedRoot(dst.Path, shared) || strings.HasPrefix(srcPath+"/", dstPath+"/") || strings.HasPrefix(dstPath+"/", srcPath+"/") || (shared && davShareID(dst.Path) != davShareID(r.URL.Path)) || (!shared && path.Dir(dstPath) == "/" && !s.liveCfg().allowRootUpload) {
 				http.Error(w, "forbidden destination", 403)
 				return
 			}
 		}
 		requestDAV := *dav
+		if route == "@private" {
+			ls, _ := personal.LoadOrStore(user, webdav.NewMemLS())
+			requestDAV.LockSystem = ls.(webdav.LockSystem)
+		}
 		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user, ip: clientIP(r)}
 		if r.Method == "PUT" {
 			tracked := &trackedBody{ReadCloser: r.Body}
@@ -173,8 +173,15 @@ func (fs secureDAVFS) Mkdir(ctx context.Context, name string, mode os.FileMode) 
 }
 
 func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode os.FileMode) (webdav.File, error) {
-	if len(fs.server.liveCfg().shares) > 0 && (name == "/" || name == "") && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
-		return &davVirtualRoot{fs: fs}, nil
+	live := fs.server.liveCfg()
+	users := live.private && path.Clean("/"+name) == "/@users"
+	if (users || len(live.shares) > 0 && (name == "/" || name == "")) && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+		if users {
+			if _, _, err := fs.resolved(name); err != nil {
+				return nil, err
+			}
+		}
+		return &davVirtualRoot{fs: fs, users: users}, nil
 	}
 	rel, full, err := fs.resolved(name)
 	if err != nil {
@@ -240,6 +247,7 @@ func (i davFileInfo) IsDir() bool        { return i.dir }
 func (i davFileInfo) Sys() any           { return nil }
 
 type davVirtualRoot struct {
+	users bool
 	fs    secureDAVFS
 	pos   int
 	items []os.FileInfo
@@ -252,13 +260,19 @@ func (f *davVirtualRoot) Write([]byte) (int, error)      { return 0, os.ErrPermi
 func (f *davVirtualRoot) Stat() (os.FileInfo, error)     { return davFileInfo{name: "/", dir: true}, nil }
 func (f *davVirtualRoot) Readdir(count int) ([]os.FileInfo, error) {
 	if f.items == nil {
-		for id, share := range f.fs.server.liveCfg().shares {
-			if p, ok := f.fs.server.sharePermission(f.fs.user, id); ok && p.Has(PermL) && f.fs.perms.Has(PermL) {
-				name := id
-				if share.Name != "" {
-					name = id
+		live := f.fs.server.liveCfg()
+		for _, e := range live.privateEntries(f.fs.user, f.users) {
+			f.items = append(f.items, davFileInfo{name: e.Name, dir: true})
+		}
+		if !f.users {
+			for id := range live.shares {
+				if live.privateRoute(id) != "" {
+					continue
 				}
-				f.items = append(f.items, davFileInfo{name: name, dir: true})
+				if p, ok := f.fs.server.sharePermission(f.fs.user, id); ok && p.Has(PermL) && f.fs.perms.Has(PermL) {
+					name := id
+					f.items = append(f.items, davFileInfo{name: name, dir: true})
+				}
 			}
 		}
 		sort.Slice(f.items, func(i, j int) bool { return f.items[i].Name() < f.items[j].Name() })
@@ -280,17 +294,38 @@ func (f *davVirtualRoot) Readdir(count int) ([]os.FileInfo, error) {
 
 type davReadDirFile struct {
 	*os.File
-	fs      secureDAVFS
-	virtual string
+	fs       secureDAVFS
+	virtual  string
+	injected bool
 }
 
 func (f *davReadDirFile) Readdir(count int) ([]os.FileInfo, error) {
+	live := f.fs.server.liveCfg()
+	root := f.virtual == "/" || f.virtual == ""
+	if root && !f.injected && live.private {
+		f.injected = true
+		es := live.privateEntries(f.fs.user, false)
+		if len(es) > 0 {
+			var out []os.FileInfo
+			for _, e := range es {
+				out = append(out, davFileInfo{name: e.Name, dir: true})
+			}
+			if count <= 0 {
+				more, err := f.Readdir(count)
+				return append(out, more...), err
+			}
+			return out, nil
+		}
+	}
 	entries, err := f.File.Readdir(count)
 	if err != nil && len(entries) == 0 {
 		return entries, err
 	}
 	filtered := entries[:0]
 	for _, entry := range entries {
+		if root && live.privateRoute(entry.Name()) != "" {
+			continue
+		}
 		child := path.Join(f.virtual, entry.Name())
 		if _, _, err := f.fs.resolved(child); err != nil || strings.HasPrefix(entry.Name(), ".webd-upload-") {
 			continue
@@ -433,6 +468,12 @@ func (fs secureDAVFS) Rename(ctx context.Context, oldName, newName string) error
 }
 
 func (fs secureDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if fs.server.liveCfg().private && path.Clean("/"+name) == "/@users" {
+		if _, _, err := fs.resolved(name); err != nil {
+			return nil, err
+		}
+		return davFileInfo{name: "@users", dir: true}, nil
+	}
 	if len(fs.server.liveCfg().shares) > 0 && (name == "/" || name == "") {
 		return davFileInfo{name: "/", dir: true}, nil
 	}

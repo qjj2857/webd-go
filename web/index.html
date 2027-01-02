@@ -546,7 +546,7 @@ async function openAdminPanel() {
   dlg.appendChild(el('h3','dlg-title','管理概览'));
   const content = el('div','dlg-sub','正在读取管理数据…'); dlg.appendChild(content);
   const editTitle=el('h4','','账号与共享配置（JSON）');dlg.appendChild(editTitle);
-  const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。version_days 使用共享 ID 或 root 作为键，数值单位为天，0 表示关闭。保存会备份 webd.conf.bak。仅 HTTPS 或服务器本机连接可保存。');dlg.appendChild(hint);
+  const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。private 为 true 时启用私人空间。version_days 使用共享 ID 或 root 作为键，数值单位为天，0 表示关闭。保存会备份 webd.conf.bak。仅 HTTPS 或服务器本机连接可保存。');dlg.appendChild(hint);
   const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
   const auditBox=el('section','admin-section');auditBox.appendChild(el('h4','','最近文件操作审计'));const auditRows=el('div','admin-rows');auditBox.appendChild(auditRows);dlg.appendChild(auditBox);
   const act = el('div','dlg-actions');
@@ -585,7 +585,7 @@ async function openAdminPanel() {
       const j = await r.json().catch(()=>({}));
       if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
       window.adminConfigVersion=j.config_version;
-      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],version_days:j.version_days||{}},null,2);
+      editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],private:!!j.private,version_days:j.version_days||{}},null,2);
       await loadAudit();
       content.className = 'admin-overview'; content.innerHTML = '';
       const addSection = (title, rows) => {
@@ -712,7 +712,7 @@ function renderToolbar() {
     if (state.cut.length) add('paste',`粘贴 (${state.cut.length})`, SVG.paste, '', pasteCut, '粘贴到当前目录');
   }
   if (sel > 0) {
-    if(sel===1&&hasPerm('r'))add('versions','版本历史','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>','sm',showVersions,'查看版本文件名、时间和来源');
+    if(sel===1&&hasPerm('r')&&state.entries.some(e=>state.selected.has(e.name)&&!e.dir))add('versions','版本历史','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>','sm',showVersions,'查看版本文件名、时间和来源');
     if (hasPerm('r')) add('download','下载', SVG.download, 'sm', downloadSelected, '下载选中的文件/文件夹（文件夹递归打包为 zip）');
     if (hasPerm('m')) {
       if (sel === 1) add('rename','重命名', SVG.edit, 'sm', renameSelected);
@@ -1074,8 +1074,8 @@ window.addEventListener('hashchange', () => {
 });
 
 /* ---------- operations ---------- */
-async function apiPost(url, body) {
-  const opt = {method:'POST'}; if (body !== undefined) opt.body = body;
+async function apiPost(url, body, headers) {
+  const opt = {method:'POST',headers}; if (body !== undefined) opt.body = body;
   const r = await fetch(url, opt);
   let j = {}; try { j = await r.json(); } catch {}
   if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));

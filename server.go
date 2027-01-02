@@ -678,7 +678,7 @@ func (s *Server) resolve(p string, perm Perm) (rel, full string, code int) {
 	}
 	// .Trash and dot-files are private no matter how they are reached
 	// (direct URL, symlink or directory junction inside the root).
-	if isTrash(rel) || isTrash(rr) || isVersionStore(rel) || isVersionStore(rr) || isStateStore(rel) || isStateStore(rr) {
+	if internalStore(rel) || internalStore(rr) {
 		dlog("reject path %q: trash is private", p)
 		return "", "", 400
 	}
@@ -781,7 +781,18 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if qp == "" {
 		qp = "/"
 	}
-	liveShares := s.liveCfg().shares
+	live := s.liveCfg()
+	liveShares := live.shares
+	if clean, ok := normalizeVirtualPath(qp); ok && clean == "@users" && live.private {
+		up, code := s.resolveUserPathInfo(user, qp, perm)
+		if code != 0 {
+			httpPathErr(w, code)
+			return
+		}
+		s.auditPrivateRead(user, "web", up, clientIP(r))
+		writeJSON(w, 200, map[string]any{"path": "/@users/", "perms": up.perms.String(), "user": user, "logged": logged, "entries": live.privateEntries(user, true)})
+		return
+	}
 	if len(liveShares) > 0 {
 		cleanQp, valid := normalizeVirtualPath(qp)
 		if !valid {
@@ -793,8 +804,11 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 403, map[string]any{"error": "no list permission", "perms": perm.String(), "user": user, "logged": logged})
 				return
 			}
-			entries := make([]listEntry, 0, len(liveShares))
+			entries := append([]listEntry{}, live.privateEntries(user, false)...)
 			for id := range liveShares {
+				if live.privateRoute(id) != "" {
+					continue
+				}
 				p, ok := s.sharePermission(user, id)
 				if !ok || !p.Has(PermL) || !perm.Has(PermL) {
 					continue
@@ -827,10 +841,14 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		internalErr(w, "list "+rel, err)
 		return
 	}
+	s.auditPrivateRead(user, "web", up, clientIP(r))
 	entries := make([]listEntry, 0, len(des))
+	if up.virtual == "" {
+		entries = append(entries, live.privateEntries(user, false)...)
+	}
 	for _, de := range des {
 		name := de.Name()
-		if strings.EqualFold(name, ".Trash") {
+		if strings.EqualFold(name, ".Trash") || rel == "" && (internalStore(name) || live.privateRoute(name) != "") {
 			continue
 		}
 		if strings.HasPrefix(name, ".") && !perm.Has(PermS) {
@@ -845,10 +863,13 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if isReparsePoint(entryInfo) {
+			if isPrivateStore(up.rel) {
+				continue
+			}
 			if up.shareID != "" && !s.realWithinShare(up.shareRoot, entryPath) {
 				continue
 			}
-			if rr, ok := realRel(s.rootReal, entryPath); !ok || isTrash(rr) || (hiddenPath(rr) && !perm.Has(PermS)) {
+			if rr, ok := realRel(s.rootReal, entryPath); !ok || internalStore(rr) || (hiddenPath(rr) && !perm.Has(PermS)) {
 				continue
 			}
 		}
@@ -938,6 +959,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel, full := up.rel, up.full
+	s.auditPrivateRead(user, "web", up, clientIP(r))
 	if r.URL.Query().Has("text") {
 		s.handleText(w, r, rel, full)
 		return
@@ -1136,7 +1158,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// them keeps working; they cannot be used to create arbitrary root files.
 	within := up.shareRel
 	rootEditorSave := editorSave && targetExists && within != "" && isTextExt(within)
-	if !s.liveCfg().allowRootUpload && within != "" && !strings.Contains(within, "/") && !rootEditorSave {
+	if !isPrivateStore(rel) && !s.liveCfg().allowRootUpload && within != "" && !strings.Contains(within, "/") && !rootEditorSave {
 		dlog("reject upload to root %s ip=%s (AllowRootUpload=false)", rel, clientIP(r))
 		httpErr(w, 400, "upload to root directory is disabled")
 		return
@@ -1343,6 +1365,7 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, 404, "not found")
 			return
 		}
+		s.auditPrivateRead(user, "web", up, clientIP(r))
 		if !seen[up.rel] {
 			seen[up.rel] = true
 			items = append(items, item{
@@ -1445,6 +1468,9 @@ func (z *zipWalker) walk(dir, entryPrefix, relPrefix string) error {
 			continue
 		}
 		if isReparsePoint(deInfo) {
+			if isPrivateStore(z.shareRoot) {
+				continue
+			}
 			if z.shared && !z.s.realWithinShare(z.shareRoot, full) {
 				continue
 			}
@@ -1458,7 +1484,11 @@ func (z *zipWalker) walk(dir, entryPrefix, relPrefix string) error {
 			}
 			full, rr = rp, r
 		}
-		if isTrash(rel) || isTrash(rr) || isVersionStore(rel) || isVersionStore(rr) || isStateStore(rel) || isStateStore(rr) || ((hiddenPath(rel) || hiddenPath(rr)) && !z.perm.Has(PermS)) {
+		if isPrivateStore(z.shareRoot) {
+			if !strings.HasPrefix(rel, z.shareRoot+"/") || hiddenPath(strings.TrimPrefix(rel, z.shareRoot+"/")) && !z.perm.Has(PermS) {
+				continue
+			}
+		} else if internalStore(rel) || internalStore(rr) || ((hiddenPath(rel) || hiddenPath(rr)) && !z.perm.Has(PermS)) {
 			continue
 		}
 		info, err := os.Stat(full)
@@ -1533,8 +1563,8 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel, full := up.rel, up.full
-	if rel == "" {
-		httpErr(w, 400, "bad path")
+	if up.shareRel == "" {
+		httpErr(w, 400, "protected root")
 		return
 	}
 	switch {
@@ -1590,7 +1620,7 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		drel, dfull := dup.rel, dup.full
-		if drel == "" {
+		if dup.shareRel == "" || isPrivateStore(rel) != isPrivateStore(drel) {
 			httpErr(w, 400, "bad destination")
 			return
 		}

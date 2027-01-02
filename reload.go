@@ -21,6 +21,7 @@ type liveConfig struct {
 	grants          []Grant
 	admins          []string
 	versionDays     map[string]int
+	private         bool
 	guest           Perm
 	maxSpeed        int64
 	maxConnSpeed    int64
@@ -60,6 +61,7 @@ func liveConfigFrom(cfg *Config) *liveConfig {
 		grants:          append([]Grant(nil), cfg.Grants...),
 		admins:          append([]string(nil), cfg.Admins...),
 		versionDays:     cloneIntMap(cfg.VersionDays),
+		private:         cfg.Private,
 		guest:           cfg.Guest,
 		maxSpeed:        cfg.MaxSpeed,
 		maxConnSpeed:    cfg.MaxConnSpeed,
