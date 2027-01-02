@@ -1255,7 +1255,7 @@ async function openEditor(en) {
   foot.append(statL, encBar); dlg.appendChild(foot);
 
   const url = fileUrl + '?text';
-  let dirty = false, saving = false, loaded = false, curEnc = 'utf-8', editing = false;
+  let dirty=false,saving=false,loaded=false,curEnc='utf-8',editing=false,loadedETag='';
   const setDirty = (d) => { dirty = d; updateStats(); };
   const updateStats = () => {
     if (!loaded) return;
@@ -1285,7 +1285,7 @@ async function openEditor(en) {
     try {
       const r = await fetch(url + (enc ? '&enc=' + encodeURIComponent(enc) : ''), {cache:'no-store'});
       if (!r.ok) { let j = {}; try { j = await r.json(); } catch {} throw new Error(j.error === 'file too large to edit' ? '文件超过 1MB，无法编辑' : (j.error === 'decode failed' ? '按所选编码解码失败' : (j.error || '读取失败'))); }
-      ta.value = await r.text();
+      loadedETag=r.headers.get('ETag')||'';ta.value=await r.text();
       curEnc = (r.headers.get('X-Encoding') || enc || 'utf-8').toLowerCase();
       if (!ENCODINGS.some(x => x[0] === curEnc)) curEnc = 'utf-8';
       encRead.value = curEnc; encSave.value = curEnc;
@@ -1308,10 +1308,10 @@ async function openEditor(en) {
     if (!canWrite || !editing || saving || !loaded) return;
     saving = true; if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '保存中…'; }
     try {
-      const r = await fetch(fileUrl + '?enc=' + encodeURIComponent(encSave.value) + '&overwrite', {method:'PUT', headers:{'Content-Type':'text/plain; charset=utf-8'}, body:ta.value});
+      const r = await fetch(fileUrl + '?enc=' + encodeURIComponent(encSave.value) + '&overwrite', {method:'PUT', headers:{'Content-Type':'text/plain; charset=utf-8',...(loadedETag?{'If-Match':loadedETag}:{})},body:ta.value});
       let j = {}; try { j = await r.json(); } catch {}
-      if (!r.ok) throw new Error((j.error || '').includes('not representable') ? '所选编码无法表示部分字符，请改用 UTF-8 保存或删除相关字符' : (j.error || ('HTTP ' + r.status)));
-      curEnc = encSave.value; encRead.value = curEnc;
+      if(!r.ok)throw new Error(r.status===412?'文件在加载后已被其他客户端修改。为避免覆盖，请关闭后重新打开，再合并你的修改。':((j.error||'').includes('not representable')?'所选编码无法表示部分字符，请改用 UTF-8 保存或删除相关字符':(j.error||('HTTP '+r.status))));
+      loadedETag=r.headers.get('ETag')||loadedETag;loadedETag=r.headers.get('ETag')||loadedETag;curEnc=encSave.value;encRead.value=curEnc;
       dirty = false; updateStats(); toast('已保存（' + encSave.options[encSave.selectedIndex].text + '）', 'ok');
       saving = false; if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '保存'; }
       return true;

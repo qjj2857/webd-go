@@ -62,7 +62,6 @@ func safeTrashDir(root, rel string, create bool) (string, error) {
 	return root, nil
 }
 func (s *Server) trashParent(parent string, create bool) (string, error) {
-	// A legacy timestamp-shaped directory may itself be a deleted tree.
 	for _, part := range strings.Split(parent, "/") {
 		if _, _, ok := parseTrashName(part); ok {
 			return "", os.ErrPermission
@@ -83,12 +82,13 @@ func (s *Server) saveTrashRecord(rel, user, virtual string) (string, error) {
 		return "", e
 	}
 	var id [16]byte
-	rand.Read(id[:])
+	if _, e = rand.Read(id[:]); e != nil {
+		return "", e
+	}
 	data, e := json.Marshal(trashRecord{hex.EncodeToString(id[:]), user, "/" + strings.Trim(virtual, "/")})
 	if e != nil {
 		return "", e
 	}
-	// A previous failed upload may have rolled its backup back into place.
 	if e = os.Remove(meta); e != nil && !os.IsNotExist(e) {
 		return "", e
 	}
@@ -105,8 +105,6 @@ func (s *Server) saveTrashRecord(rel, user, virtual string) (string, error) {
 	}
 	return meta, e
 }
-
-// Never descend into a deleted directory, even if it contains timestamp-shaped names.
 func (s *Server) walkTrash(fn func(string, string, os.FileInfo, time.Time) bool) error {
 	root, e := s.trashParent("", false)
 	if os.IsNotExist(e) {
@@ -246,14 +244,24 @@ func (s *Server) handleTrash(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, 403, "restore denied")
 			return
 		}
-		unlock, e := s.lockPrivateWrite(user, up)
+	}
+	// Lock order: owner quota, destination path, then trash metadata.
+	var unlockQuota func()
+	if r.Method == "POST" {
+		var e error
+		unlockQuota, e = s.lockPrivateWrite(user, up)
 		if e != nil {
 			httpErr(w, 500, "quota unavailable")
 			return
 		}
-		defer unlock()
+		defer unlockQuota()
 	}
-	// Uploads take the account lock first. Recheck identity after acquiring both locks.
+	lockTarget := src
+	if r.Method == "POST" {
+		lockTarget = up.full
+	}
+	unlockFile := s.lockFile(lockTarget, true)
+	defer unlockFile()
 	s.trashMu.Lock()
 	defer s.trashMu.Unlock()
 	b, e := os.ReadFile(meta)

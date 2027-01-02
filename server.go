@@ -149,6 +149,7 @@ type Server struct {
 	confMu           sync.Mutex // serializes config file read/rewrite (reload vs save bans)
 	adminConfigMu    sync.Mutex // serializes admin config save + reload transactions
 	trashMu          sync.Mutex
+	fileLocks        fileLockTable
 	versionMu        sync.Mutex
 	privateQuotaMu   sync.Mutex
 	privateUserLocks sync.Map
@@ -1007,6 +1008,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel, full := up.rel, up.full
+	fileUnlock := s.lockFile(full, false)
+	defer fileUnlock()
 	s.auditPrivateRead(user, "web", up, clientIP(r))
 	if r.URL.Query().Has("text") {
 		s.handleText(w, r, rel, full)
@@ -1059,7 +1062,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		// letting the file work as an <img>/CSS asset in static sites.
 		w.Header().Set("Content-Security-Policy", "sandbox")
 	}
-	w.Header().Set("ETag", fmt.Sprintf("\"%x-%x\"", st.ModTime().UnixNano(), st.Size()))
+	w.Header().Set("ETag", fileETag(st))
 	var rw http.ResponseWriter = w
 	if r.Method != http.MethodHead {
 		lw := newLimitWriter(w, s.maxConnRate, s.global)
@@ -1074,6 +1077,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full string) {
+	unlock := s.lockFile(full, false)
+	defer unlock()
 	if !isTextExt(rel) {
 		httpErr(w, 415, "not a text file")
 		return
@@ -1099,6 +1104,7 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request, rel, full st
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Encoding", enc)
+	w.Header().Set("ETag", fileETag(st))
 	w.Header().Set("Cache-Control", "no-store")
 	out := newLimitWriter(w, s.maxConnRate, s.global)
 	_, _ = out.Write([]byte(text))
@@ -1288,12 +1294,14 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	tmpName := tmp.Name()
 	var werr error
 	if offset > 0 {
+		readUnlock := s.lockFile(full, false)
 		src, oerr := os.Open(full)
 		if oerr != nil {
 			werr = oerr
 		} else {
 			_, werr = io.CopyN(tmp, src, offset)
 			src.Close()
+			readUnlock()
 		}
 	}
 	if werr == nil {
@@ -1319,6 +1327,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer quotaUnlock()
+	fileUnlock := s.lockFile(full, true)
+	defer fileUnlock()
+	if !checkWritePreconditions(w, r, full) {
+		_ = os.Remove(tmpName)
+		return
+	}
 	tmpInfo, quotaErr := os.Stat(tmpName)
 	if quotaErr == nil {
 		quotaErr = s.checkPrivateQuota(user, up, tmpInfo.Size())
@@ -1377,6 +1391,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	s.searchChanged(rel)
 	s.recordAudit(user, "web", "upload", up.virtual, "", clientIP(r))
+	if st, e := os.Stat(full); e == nil {
+		w.Header().Set("ETag", fileETag(st))
+	}
 	w.WriteHeader(200)
 }
 
@@ -1610,6 +1627,8 @@ func (z *zipWalker) addFile(full, entry string) error {
 	if err != nil {
 		return err
 	}
+	unlock := z.s.lockFile(full, false)
+	defer unlock()
 	f, err := os.Open(full)
 	if err != nil {
 		return nil
@@ -1644,6 +1663,8 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case q.Has("mkdir"):
+		unlock := s.lockFile(full, true)
+		defer unlock()
 		if _, err := os.Stat(full); err == nil {
 			httpErr(w, 409, "already exists")
 			return
@@ -1726,6 +1747,15 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		unlock := s.lockFile(commonLockPath(filepath.Dir(full), filepath.Dir(dfull)), true)
+		defer unlock()
+		if _, err := os.Lstat(dfull); err == nil && !caseOnly {
+			httpErr(w, 409, "destination exists")
+			return
+		} else if err != nil && !os.IsNotExist(err) {
+			httpErr(w, 500, "cannot inspect destination")
+			return
+		}
 		if err := os.Rename(full, dfull); err != nil {
 			internalErr(w, "rename "+rel+" -> "+drel, err)
 			return
@@ -1740,6 +1770,8 @@ func (s *Server) handleOps(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, 404, "not found")
 			return
 		}
+		unlock := s.lockFile(full, true)
+		defer unlock()
 		// Move to .Trash/<original directory>/.<timestamp>.<name>, keeping hierarchy.
 		_, trashRel, err := s.moveToTrash(full, rel, user, up.virtual)
 		if err != nil {

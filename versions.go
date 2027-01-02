@@ -517,6 +517,8 @@ func (s *Server) handleVersionRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer quotaUnlock()
+	fileUnlock := s.lockFile(p.full, true)
+	defer fileUnlock()
 	tmpInfo, quotaErr := os.Stat(tmpName)
 	if quotaErr == nil {
 		quotaErr = s.checkPrivateQuota(user, p, tmpInfo.Size())

@@ -115,10 +115,11 @@ func (s *Server) webDAVHandler() http.Handler {
 			requestDAV.LockSystem = ls.(webdav.LockSystem)
 		}
 		quotaExceededFlag := &atomic.Bool{}
-		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user, ip: clientIP(r), quotaExceeded: quotaExceededFlag}
-		w = davQuotaWriter{ResponseWriter: w, quota: quotaExceededFlag}
+		preconditionFailed := &atomic.Bool{}
+		requestDAV.FileSystem = secureDAVFS{server: s, perms: perm, user: user, ip: clientIP(r), quotaExceeded: quotaExceededFlag, preconditionFailed: preconditionFailed}
+		w = davQuotaWriter{ResponseWriter: w, quota: quotaExceededFlag, precondition: preconditionFailed}
 		if r.Method == "PUT" {
-			tracked := &trackedBody{ReadCloser: r.Body}
+			tracked := &trackedBody{ReadCloser: r.Body, headers: r.Header.Clone()}
 			r = r.Clone(context.WithValue(r.Context(), uploadBodyKey{}, tracked))
 			r.Body = tracked
 		}
@@ -152,19 +153,23 @@ func davProtectedRoot(name string, shared bool) bool {
 }
 
 type secureDAVFS struct {
-	server        *Server
-	perms         Perm
-	user          string
-	ip            string
-	quotaExceeded *atomic.Bool
+	server             *Server
+	perms              Perm
+	user               string
+	ip                 string
+	quotaExceeded      *atomic.Bool
+	preconditionFailed *atomic.Bool
 }
 type davQuotaWriter struct {
 	http.ResponseWriter
-	quota *atomic.Bool
+	quota        *atomic.Bool
+	precondition *atomic.Bool
 }
 
 func (w davQuotaWriter) WriteHeader(code int) {
-	if code == http.StatusMethodNotAllowed && w.quota != nil && w.quota.Load() {
+	if w.precondition != nil && w.precondition.Load() && code >= 400 {
+		code = http.StatusPreconditionFailed
+	} else if code == http.StatusMethodNotAllowed && w.quota != nil && w.quota.Load() {
 		code = 507
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -192,6 +197,8 @@ func (fs secureDAVFS) Mkdir(ctx context.Context, name string, mode os.FileMode) 
 	if !validWinName(path.Base(rel)) {
 		return os.ErrInvalid
 	}
+	unlock := fs.server.lockFile(full, true)
+	defer unlock()
 	if err := os.Mkdir(full, mode.Perm()); err != nil {
 		return err
 	}
@@ -226,14 +233,16 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 		return nil, os.ErrInvalid
 	}
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+		unlock := fs.server.lockFile(full, false)
 		f, err := os.Open(full)
 		if err != nil {
+			unlock()
 			return nil, err
 		}
-		if st, err := f.Stat(); err == nil && st.IsDir() {
-			return &davReadDirFile{File: f, fs: fs, virtual: name}, nil
+		if st, e := f.Stat(); e == nil && st.IsDir() {
+			return &davReadDirFile{File: f, fs: fs, virtual: name, unlock: unlock}, nil
 		}
-		return f, nil
+		return &davLockedFile{File: f, unlock: unlock}, nil
 	}
 	if !fs.perms.Has(PermU) || rel == "" || ((path.Dir(rel) == "." && !fs.server.liveCfg().allowRootUpload) && !isPrivateStore(rel)) {
 		return nil, os.ErrPermission
@@ -255,8 +264,17 @@ func (fs secureDAVFS) OpenFile(ctx context.Context, name string, flag int, mode 
 	if action == "" {
 		action = "upload"
 	}
-	return &davUploadFile{File: f, fs: fs, rel: rel, virtual: name, full: full, temp: tmp, body: body, auditAction: action}, nil
+	return &davUploadFile{File: f, fs: fs, rel: rel, virtual: name, full: full, temp: tmp, body: body, auditAction: action, preconditionFailed: fs.preconditionFailed}, nil
 }
+
+type davLockedFile struct {
+	*os.File
+	unlock func()
+}
+
+func (f *davLockedFile) Close() error                         { e := f.File.Close(); f.unlock(); return e }
+func (f *davLockedFile) Readdir(n int) ([]os.FileInfo, error) { return f.File.Readdir(n) }
+func (f *davLockedFile) Readdirnames(n int) ([]string, error) { return f.File.Readdirnames(n) }
 
 type davFileInfo struct {
 	name string
@@ -349,8 +367,16 @@ type davReadDirFile struct {
 	fs       secureDAVFS
 	virtual  string
 	injected bool
+	unlock   func()
 }
 
+func (f *davReadDirFile) Close() error {
+	e := f.File.Close()
+	if f.unlock != nil {
+		f.unlock()
+	}
+	return e
+}
 func (f *davReadDirFile) Readdir(count int) ([]os.FileInfo, error) {
 	live := f.fs.server.liveCfg()
 	root := f.virtual == "/" || f.virtual == ""
@@ -392,8 +418,9 @@ type davAuditActionKey struct{}
 
 type trackedBody struct {
 	io.ReadCloser
-	mu  sync.Mutex
-	err error
+	headers http.Header
+	mu      sync.Mutex
+	err     error
 }
 
 func (b *trackedBody) Read(p []byte) (int, error) {
@@ -414,12 +441,13 @@ func (b *trackedBody) failed() bool {
 
 type davUploadFile struct {
 	*os.File
-	fs              secureDAVFS
-	rel, full, temp string
-	virtual         string
-	body            *trackedBody
-	writeErr        error
-	auditAction     string
+	fs                 secureDAVFS
+	rel, full, temp    string
+	virtual            string
+	body               *trackedBody
+	writeErr           error
+	auditAction        string
+	preconditionFailed *atomic.Bool
 }
 
 func (f *davUploadFile) Write(b []byte) (int, error) {
@@ -458,6 +486,22 @@ func (f *davUploadFile) Close() error {
 		return quotaErr
 	}
 	defer quotaUnlock()
+	unlockFile := f.fs.server.lockFile(f.full, true)
+	defer unlockFile()
+	if f.body != nil {
+		ok, e := preconditionsOK(f.body.headers, f.full)
+		if e != nil {
+			_ = os.Remove(f.temp)
+			return e
+		}
+		if !ok {
+			_ = os.Remove(f.temp)
+			if f.preconditionFailed != nil {
+				f.preconditionFailed.Store(true)
+			}
+			return errors.New("write precondition failed")
+		}
+	}
 	tmpInfo, quotaErr := os.Stat(f.temp)
 	if quotaErr == nil {
 		quotaErr = f.fs.server.checkPrivateQuota(f.fs.user, up, tmpInfo.Size())
@@ -505,6 +549,8 @@ func (fs secureDAVFS) RemoveAll(ctx context.Context, name string) error {
 	if err != nil || rel == "" {
 		return os.ErrPermission
 	}
+	unlock := fs.server.lockFile(full, true)
+	defer unlock()
 	if _, err := os.Lstat(full); err != nil {
 		return err
 	}
@@ -528,6 +574,8 @@ func (fs secureDAVFS) Rename(ctx context.Context, oldName, newName string) error
 	if oldRel == newRel {
 		return nil
 	}
+	unlock := fs.server.lockFile(commonLockPath(oldFull, newFull), true)
+	defer unlock()
 	if _, err := os.Lstat(newFull); err == nil {
 		return os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {
