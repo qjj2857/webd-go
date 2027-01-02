@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -196,5 +198,84 @@ func TestLoadCertManagerDoesNotIssueNetworkCertificate(t *testing.T) {
 	}
 	if _, err = newCertManager(cfg); err == nil || !bytes.Contains([]byte(err.Error()), []byte("missing AliDNS")) {
 		t.Fatalf("newCertManager should still attempt issuance: %v", err)
+	}
+}
+
+func TestACMEExportPEMAndSecondaryImport(t *testing.T) {
+	dir := t.TempDir()
+	root := t.TempDir()
+	cfgPath := filepath.Join(dir, "web-go.conf")
+	cfg := &Config{
+		Path: cfgPath, Root: root,
+		WebDAV: true, ACMEDomains: []string{"dav.example.com", "*.example.com"},
+		ACMEEmail: "ops@example.com", ACMEStaging: true, ACMEAgree: true,
+		ACMEExportPEM: true,
+	}
+	t.Setenv("WEBD_ALI_ACCESS_KEY_ID", "")
+	t.Setenv("WEBD_ALI_ACCESS_KEY_SECRET", "")
+	first := testPair(t, 60)
+	primary := &certManager{cfg: cfg, file: cfgPath + ".acme-staging"}
+	if err := primary.save(acmeState{Chain: first.Certificate, Key: first.PrivateKey}); err != nil {
+		t.Fatal(err)
+	}
+	certPath, keyPath := exportedCertificatePaths(cfg)
+	if certPath != cfgPath+".crt.pem" || keyPath != cfgPath+".key.pem" {
+		t.Fatalf("export paths = %q %q", certPath, keyPath)
+	}
+	if got, err := os.ReadFile(certPath); err != nil || !bytes.Equal(got, first.Certificate) {
+		t.Fatalf("exported cert = %v err=%v", len(got), err)
+	}
+	if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, first.PrivateKey) {
+		t.Fatalf("exported key = %v err=%v", len(got), err)
+	}
+
+	// Simulate the secondary machine: no local ACME state/credentials, only
+	// the synced exported PEM files. It must load the certificate without
+	// initiating ACME issuance.
+	if err := os.Remove(primary.file); err != nil {
+		t.Fatal(err)
+	}
+	secondary, err := loadCertManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondary == nil || secondary.active.Load() == nil || !secondary.imported {
+		t.Fatalf("secondary did not import exported certificate: %+v", secondary)
+	}
+	if secondary.active.Load().Leaf == nil || !slices.Contains(secondary.active.Load().Leaf.DNSNames, "dav.example.com") {
+		t.Fatal("imported leaf names missing")
+	}
+	bundle, err := loadCertificateBundle(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(bundle.Source, "导入") || !bytes.Equal(bundle.Chain, first.Certificate) {
+		t.Fatalf("imported bundle = %q %d", bundle.Source, len(bundle.Chain))
+	}
+
+	// Primary renews and replaces the exported files; the secondary watch
+	// path must pick them up without restarting.
+	second := testPair(t, 90)
+	if err := primary.save(acmeState{Chain: second.Certificate, Key: second.PrivateKey}); err != nil {
+		t.Fatal(err)
+	}
+	if err := secondary.loadImported(); err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := loadCertificateBundle(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(renewed.Chain, second.Certificate) {
+		t.Fatal("secondary did not reload renewed exported certificate")
+	}
+}
+
+func TestRewritePreservesACMEExportPEM(t *testing.T) {
+	old := []byte("Webd.ACME.ExportPEM true\nWebd.Protocol https\nWebd.Listen 0.0.0.0:443\nWebd.WebDAV.Host dav.example.com\n")
+	cfg := &Config{Protocol: "https", Listen: []string{"0.0.0.0:443"}, WebDAV: true, WebDAVHosts: []string{"dav.example.com"}, ACMEDomains: []string{"dav.example.com"}, ACMEEmail: "a@example.com", ACMEAgree: true, ACMEExportPEM: true}
+	out := rewriteTLSConfig(old, cfg)
+	if !bytes.Contains(out, []byte("Webd.ACME.ExportPEM true")) {
+		t.Fatalf("export option lost: %s", out)
 	}
 }

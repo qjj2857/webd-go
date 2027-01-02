@@ -45,11 +45,12 @@ func (u *certUser) GetRegistration() *registration.Resource { return u.reg }
 func (u *certUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
 type certManager struct {
-	cfg    *Config
-	file   string
-	state  acmeState
-	active atomic.Pointer[tls.Certificate]
-	issue  func(*certManager) (*certificate.Resource, error)
+	cfg      *Config
+	file     string
+	state    acmeState
+	active   atomic.Pointer[tls.Certificate]
+	imported bool
+	issue    func(*certManager) (*certificate.Resource, error)
 }
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -110,6 +111,50 @@ func (m *certManager) save(state acmeState) error {
 		return err
 	}
 	m.state = state
+	if m.cfg.ACMEExportPEM && len(state.Chain) > 0 && len(state.Key) > 0 {
+		if exportErr := m.writeExportedPEM(state); exportErr != nil {
+			dlog("ACME PEM export failed: %v", exportErr)
+		}
+	}
+	return nil
+}
+
+func (m *certManager) writeExportedPEM(state acmeState) error {
+	certPath, keyPath := exportedCertificatePaths(m.cfg)
+	if certPath == "" || keyPath == "" {
+		return errors.New("missing config file path")
+	}
+	if err := atomicConfigReplaceNoBackup(certPath, state.Chain); err != nil {
+		return err
+	}
+	if err := atomicConfigReplaceNoBackup(keyPath, state.Key); err != nil {
+		return err
+	}
+	dlog("exported ACME certificate PEM: cert=%s key=%s", certPath, keyPath)
+	return nil
+}
+
+func (m *certManager) loadImported() error {
+	certPath, keyPath := exportedCertificatePaths(m.cfg)
+	if certPath == "" || keyPath == "" {
+		return errors.New("missing config file path")
+	}
+	chain, err := os.ReadFile(certPath)
+	if err != nil {
+		return err
+	}
+	key, err := os.ReadFile(keyPath)
+	if err != nil {
+		return err
+	}
+	pair, err := tls.X509KeyPair(chain, key)
+	if err != nil {
+		return err
+	}
+	if !m.usable(&pair) {
+		return errors.New("exported certificate is expired or does not cover ACME domains")
+	}
+	m.active.Store(&pair)
 	return nil
 }
 func (m *certManager) load() error {
@@ -346,12 +391,30 @@ func newCertManagerMode(cfg *Config, issueNow bool) (*certManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = m.load(); err != nil {
-		return nil, err
+	loadErr := m.load()
+	if loadErr != nil {
+		if !cfg.ACMEExportPEM {
+			return nil, loadErr
+		}
+		dlog("ACME state unavailable (%v); trying exported PEM", loadErr)
+	}
+	if m.active.Load() == nil && cfg.ACMEExportPEM {
+		if importErr := m.loadImported(); importErr == nil {
+			m.imported = true
+			certPath, _ := exportedCertificatePaths(cfg)
+			dlog("loaded imported ACME certificate: %s", certPath)
+		} else if !os.IsNotExist(importErr) {
+			dlog("imported ACME certificate unavailable: %v", importErr)
+		}
 	}
 	if m.active.Load() == nil && issueNow {
 		if err = issueInitialCertificate(m, nil); err != nil {
 			return nil, err
+		}
+	}
+	if !m.imported && m.active.Load() != nil && cfg.ACMEExportPEM && len(m.state.Chain) > 0 && len(m.state.Key) > 0 {
+		if exportErr := m.writeExportedPEM(m.state); exportErr != nil {
+			dlog("ACME PEM export failed: %v", exportErr)
 		}
 	}
 	return m, nil
@@ -392,7 +455,7 @@ func (m *certManager) tlsConfig() *tls.Config {
 }
 func (m *certManager) watch(done <-chan struct{}) {
 	interval := time.Minute
-	if m.file != "" {
+	if m.file != "" && !m.imported {
 		interval = 12 * time.Hour
 	}
 	timer := time.NewTimer(0)
@@ -403,16 +466,19 @@ func (m *certManager) watch(done <-chan struct{}) {
 			return
 		case <-timer.C:
 			var err error
-			if m.file != "" {
+			switch {
+			case m.imported:
+				err = m.loadImported()
+			case m.file != "":
 				err = m.refresh()
-			} else {
+			default:
 				err = m.manual(webDAVTLSFiles(m.cfg))
 			}
 			if err != nil {
 				log.Printf("WebDAV TLS: keeping previous certificate: %v", err)
 			}
-			if leaf := m.active.Load().Leaf; time.Until(leaf.NotAfter) < 7*24*time.Hour {
-				log.Printf("WebDAV TLS expires %s", leaf.NotAfter)
+			if pair := m.active.Load(); pair != nil && pair.Leaf != nil && time.Until(pair.Leaf.NotAfter) < 7*24*time.Hour {
+				log.Printf("WebDAV TLS expires %s", pair.Leaf.NotAfter)
 			}
 			timer.Reset(interval)
 		}

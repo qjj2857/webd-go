@@ -125,6 +125,7 @@ type Config struct {
 	ACMEDomains   []string
 	ACMEStaging   bool
 	ACMEAgree     bool
+	ACMEExportPEM bool
 	Guest         Perm // unauthenticated permissions, used as-is even when Users exist
 	Hide          bool
 	Debug         bool
@@ -272,6 +273,8 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			cfg.ACMEStaging = len(toks) > 1 && parseBool(toks[1])
 		case "webd.acme.agreetos":
 			cfg.ACMEAgree = len(toks) > 1 && parseBool(toks[1])
+		case "webd.acme.exportpem":
+			cfg.ACMEExportPEM = len(toks) == 1 || parseBool(toks[1])
 		case "webd.webdav.tlscert":
 			if len(toks) > 1 {
 				cfg.WebDAVTLSCert = toks[1]

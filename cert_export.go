@@ -14,6 +14,14 @@ import (
 	"time"
 )
 
+func exportedCertificatePaths(cfg *Config) (cert, key string) {
+	base := configDiskPath(cfg)
+	if base == "" {
+		return "", ""
+	}
+	return base + ".crt.pem", base + ".key.pem"
+}
+
 // certificateBundle is the PEM material exported for use by other programs.
 type certificateBundle struct {
 	Chain   []byte
@@ -45,36 +53,50 @@ func loadCertificateBundle(cfg *Config) (certificateBundle, error) {
 		return certificateBundle{}, errors.New("缺少配置")
 	}
 	if len(cfg.ACMEDomains) > 0 {
-		file, err := acmeStatePath(cfg)
-		if err != nil {
-			return certificateBundle{}, err
-		}
-		data, err := os.ReadFile(file)
-		if os.IsNotExist(err) {
-			return certificateBundle{}, errors.New("尚未签发 ACME 证书")
-		}
-		if err != nil {
-			return certificateBundle{}, err
-		}
-		raw, err := protectState(data, true)
-		if err != nil {
-			return certificateBundle{}, errors.New("无法解密 ACME 证书状态（请使用保存凭据的同一 Windows 账号）")
-		}
-		var state acmeState
-		if err := json.Unmarshal(raw, &state); err != nil {
-			return certificateBundle{}, errors.New("ACME 证书状态文件格式无效")
-		}
-		if len(state.Chain) == 0 || len(state.Key) == 0 {
-			return certificateBundle{}, errors.New("ACME 证书尚未签发完成")
-		}
-		if _, err := tls.X509KeyPair(state.Chain, state.Key); err != nil {
-			return certificateBundle{}, fmt.Errorf("ACME 证书与私钥不匹配: %w", err)
-		}
 		source := "ACME 正式证书"
 		if cfg.ACMEStaging {
 			source = "ACME 测试证书"
 		}
-		return certificateBundle{Chain: state.Chain, Key: state.Key, Source: source, Staging: cfg.ACMEStaging}, nil
+		var stateErr error
+		file, err := acmeStatePath(cfg)
+		if err != nil {
+			stateErr = err
+		} else {
+			data, readErr := os.ReadFile(file)
+			if readErr != nil {
+				stateErr = readErr
+			} else {
+				raw, decryptErr := protectState(data, true)
+				if decryptErr != nil {
+					stateErr = errors.New("无法解密 ACME 证书状态（请使用保存凭据的同一 Windows 账号）")
+				} else {
+					var state acmeState
+					if unmarshalErr := json.Unmarshal(raw, &state); unmarshalErr != nil {
+						stateErr = errors.New("ACME 证书状态文件格式无效")
+					} else if len(state.Chain) == 0 || len(state.Key) == 0 {
+						stateErr = errors.New("ACME 证书尚未签发完成")
+					} else if _, pairErr := tls.X509KeyPair(state.Chain, state.Key); pairErr != nil {
+						stateErr = fmt.Errorf("ACME 证书与私钥不匹配: %w", pairErr)
+					} else {
+						return certificateBundle{Chain: state.Chain, Key: state.Key, Source: source, Staging: cfg.ACMEStaging}, nil
+					}
+				}
+			}
+		}
+		if cfg.ACMEExportPEM {
+			certPath, keyPath := exportedCertificatePaths(cfg)
+			if chain, certErr := os.ReadFile(certPath); certErr == nil {
+				if key, keyErr := os.ReadFile(keyPath); keyErr == nil {
+					if _, pairErr := tls.X509KeyPair(chain, key); pairErr == nil {
+						return certificateBundle{Chain: chain, Key: key, Source: source + "（导入）", Staging: cfg.ACMEStaging}, nil
+					}
+				}
+			}
+		}
+		if stateErr == nil || os.IsNotExist(stateErr) {
+			return certificateBundle{}, errors.New("尚未签发 ACME 证书")
+		}
+		return certificateBundle{}, stateErr
 	}
 
 	certPath, keyPath := webDAVTLSFiles(cfg)

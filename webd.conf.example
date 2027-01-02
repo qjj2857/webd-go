@@ -68,6 +68,11 @@ Webd.User rlumSD admin yourpassword
 
 # 可选：启用虚拟共享与用户组 ACL。未配置 Webd.Share 时保持旧的单根目录权限行为。
 # Webd.Group <组名> <用户名> [更多用户名...]
+# ACME 多机共享配置：一台主机签发证书并自动导出 PEM，另一台通过同步目录导入。
+# 在同步的配置文件中加入：
+# Webd.ACME.ExportPEM true
+# 导出文件为 <配置文件>.crt.pem 和 <配置文件>.key.pem（明文私钥，请保护同步目录）。
+# 从机应排除 .alidns、.acme、.acme-staging，只同步配置和这两个 PEM 文件。
 # Webd.Share <稳定ID> <用户可见显示名> <共享根相对路径>
 # Webd.Grant <共享ID> <用户名或@组名> <权限>
 # 网页/WebDAV 根目录显示“显示名称”，后台仍以稳定 ID 区分共享。
