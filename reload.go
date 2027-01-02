@@ -19,6 +19,7 @@ type liveConfig struct {
 	groups          map[string][]string
 	shares          map[string]Share
 	grants          []Grant
+	admins          []string
 	guest           Perm
 	maxSpeed        int64
 	maxConnSpeed    int64
@@ -49,6 +50,7 @@ func liveConfigFrom(cfg *Config) *liveConfig {
 		groups:          cloneGroups(cfg.Groups),
 		shares:          cloneShares(cfg.Shares),
 		grants:          append([]Grant(nil), cfg.Grants...),
+		admins:          append([]string(nil), cfg.Admins...),
 		guest:           cfg.Guest,
 		maxSpeed:        cfg.MaxSpeed,
 		maxConnSpeed:    cfg.MaxConnSpeed,

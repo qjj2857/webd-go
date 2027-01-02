@@ -103,6 +103,7 @@ type Config struct {
 	Groups        map[string][]string
 	Shares        map[string]Share
 	Grants        []Grant
+	Admins        []string
 	Guest         Perm // unauthenticated permissions, used as-is even when Users exist
 	Hide          bool
 	Debug         bool
@@ -257,6 +258,8 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			if len(toks) >= 4 {
 				cfg.Grants = append(cfg.Grants, Grant{Share: toks[1], Subject: toks[2], Perms: parsePerm(toks[3])})
 			}
+		case "webd.admin":
+			cfg.Admins = append(cfg.Admins, toks[1:]...)
 		case "webd.guest":
 			if len(toks) > 1 {
 				cfg.Guest = parsePerm(toks[1])

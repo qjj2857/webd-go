@@ -615,18 +615,18 @@ func TestSearchWatcherUpdates(t *testing.T) {
 	// New file.
 	mustWrite(t, filepath.Join(root, "watched.txt"), "abc")
 	waitSearch(t, srv, "/api/search?q=watched", "", "", func(r searchResp) bool {
-		return r.Total == 1 && r.Results[0].Path == "/watched.txt"
+		return r.Total == 1 && len(r.Results) > 0 && r.Results[0].Path == "/watched.txt"
 	})
 	// New directory with content, then rename the directory.
 	mustWrite(t, filepath.Join(root, "dir1", "inner.txt"), "12345")
 	waitSearch(t, srv, "/api/search?q=inner", "", "", func(r searchResp) bool {
-		return r.Total == 1 && r.Results[0].Path == "/dir1/inner.txt"
+		return r.Total == 1 && len(r.Results) > 0 && r.Results[0].Path == "/dir1/inner.txt"
 	})
 	if err := os.Rename(filepath.Join(root, "dir1"), filepath.Join(root, "dir2")); err != nil {
 		t.Fatal(err)
 	}
 	waitSearch(t, srv, "/api/search?q=inner", "", "", func(r searchResp) bool {
-		return r.Total == 1 && r.Results[0].Path == "/dir2/inner.txt"
+		return r.Total == 1 && len(r.Results) > 0 && r.Results[0].Path == "/dir2/inner.txt"
 	})
 	_, r := searchGet(t, srv, "/api/search?q=dir1", "", "")
 	// The old directory name must be gone.
@@ -642,7 +642,7 @@ func TestSearchWatcherUpdates(t *testing.T) {
 	// File metadata update.
 	mustWrite(t, filepath.Join(root, "watched.txt"), "0123456789")
 	waitSearch(t, srv, "/api/search?q=watched", "", "", func(r searchResp) bool {
-		return r.Total == 1 && r.Results[0].Size == 10
+		return r.Total == 1 && len(r.Results) > 0 && r.Results[0].Size == 10
 	})
 	// Delete directory subtree.
 	retryRemoveAll(t, filepath.Join(root, "dir2"))

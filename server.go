@@ -404,6 +404,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Write(qrJS)
 		return
+	case "/api/admin/overview":
+		s.handleAdminOverview(w, r)
+		return
+	case "/api/admin/reload":
+		s.handleAdminReload(w, r)
+		return
 	case "/api/lanip":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			httpErr(w, 405, "method not allowed")

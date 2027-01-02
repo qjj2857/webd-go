@@ -37,6 +37,9 @@ Webd.User rlumSD admin yourpassword
 # Webd.Grant eng @engineering rlum
 # Webd.Grant public @engineering rl
 
+# 管理后台独立管理员名单；只有这些账号可以访问 /api/admin/*
+# Webd.Admin admin itmanager
+
 # 未登录访客权限，默认 rl；设置为 0 表示禁用访客
 # 未登录访客完全按这里的权限生效（即使配置了用户也不会自动降级）
 # 只想让访客用 wget/curl 下载已知文件、不能列目录/进网页界面时，写成 Webd.Guest r
