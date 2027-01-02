@@ -104,6 +104,10 @@ type Config struct {
 	Shares        map[string]Share
 	Grants        []Grant
 	Admins        []string
+	ACMEEmail     string
+	ACMEDomains   []string
+	ACMEStaging   bool
+	ACMEAgree     bool
 	Guest         Perm // unauthenticated permissions, used as-is even when Users exist
 	Hide          bool
 	Debug         bool
@@ -228,6 +232,19 @@ func loadConfigReader(cfg *Config, rd io.Reader) error {
 			if len(toks) > 1 {
 				cfg.WebDAVListen = append(cfg.WebDAVListen, toks[1])
 			}
+		case "webd.acme.domains":
+			if len(toks) < 2 {
+				return fmt.Errorf("Webd.ACME.Domains requires domain names")
+			}
+			cfg.ACMEDomains = append(cfg.ACMEDomains, toks[1:]...)
+		case "webd.acme.email":
+			if len(toks) > 1 {
+				cfg.ACMEEmail = toks[1]
+			}
+		case "webd.acme.staging":
+			cfg.ACMEStaging = len(toks) > 1 && parseBool(toks[1])
+		case "webd.acme.agreetos":
+			cfg.ACMEAgree = len(toks) > 1 && parseBool(toks[1])
 		case "webd.webdav.tlscert":
 			if len(toks) > 1 {
 				cfg.WebDAVTLSCert = toks[1]

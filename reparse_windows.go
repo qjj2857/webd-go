@@ -50,9 +50,8 @@ func resolvedFilePath(name string) (string, error) {
 		return "", callErr
 	}
 	out := syscall.UTF16ToString(buf[:n])
-	out = strings.TrimPrefix(out, `\\?\UNC\`)
-	if strings.HasPrefix(strings.ToLower(out), `unc\`) {
-		out = `\` + out[4:]
+	if strings.HasPrefix(strings.ToLower(out), `\\?\unc\`) {
+		out = `\\` + out[8:]
 	} else {
 		out = strings.TrimPrefix(out, `\\?\`)
 	}

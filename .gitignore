@@ -1,6 +1,9 @@
 # runtime/config files that may contain local paths or credentials
 webd.conf
 webd.log
+*.acme
+*.acme-staging
+.acme-*
 *.exe
 dist/
 .Trash/

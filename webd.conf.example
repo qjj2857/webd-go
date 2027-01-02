@@ -21,6 +21,19 @@ Webd.Listen 9212
 # 相对路径相对于 webd.conf 所在目录。证书可使用 PEM fullchain。
 # Webd.WebDAV.TLSCert "cert/fullchain.pem"
 # Webd.WebDAV.TLSKey "cert/privatekey.pem"
+# 手动 PEM 每分钟重新加载；私钥请放在共享目录之外。
+# 或使用 Let's Encrypt + 阿里云 DNS-01（与上述手动配置互斥）。
+# 配置目录必须在共享根之外；域名用小写 ASCII，以空格分隔。
+# 进程环境提供 WEBD_ALI_ACCESS_KEY_ID、WEBD_ALI_ACCESS_KEY_SECRET，切勿写入配置。
+# Webd.ACME.Domains dav.example.com *.example.com
+# Webd.ACME.Email ops@example.com
+# Webd.ACME.Staging true
+# 仅当已阅读并同意 Let's Encrypt 服务协议后才启用下一项。
+# Webd.ACME.AgreeTOS true
+# Staging 测试证书不受 Windows 信任。正式签发请显式改为 false 并重启。
+# 首次签发失败时启动终止，不回退 HTTP。之后每 12 小时检查续期。
+# 账户和证书状态保存到配置文件名加 .acme 或 .acme-staging；
+# Windows 使用当前运行账户 DPAPI，Unix 使用 0600 明文文件，目录须限制权限。
 
 # 用户权限、用户名、密码
 # 权限: r=读取 l=列目录 u=上传/编辑保存 m=删除/重命名/移动 S=显示隐藏文件 D=仅前端下载链接加 download 属性（兼容保留，服务端不限制）

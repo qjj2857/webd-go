@@ -193,6 +193,12 @@ func (s *Server) ReloadConfig() (ReloadReport, error) {
 	if !sameStrings(fresh.Listen, s.cfg.Listen) {
 		rep.RestartOnly = append(rep.RestartOnly, "Webd.Listen 监听地址")
 	}
+	if fresh.WebDAV != s.cfg.WebDAV || !sameStrings(fresh.WebDAVListen, s.cfg.WebDAVListen) || fresh.WebDAVTLSCert != s.cfg.WebDAVTLSCert || fresh.WebDAVTLSKey != s.cfg.WebDAVTLSKey {
+		rep.RestartOnly = append(rep.RestartOnly, "Webd.WebDAV 监听和证书路径")
+	}
+	if fresh.ACMEAgree != s.cfg.ACMEAgree || fresh.ACMEStaging != s.cfg.ACMEStaging || fresh.ACMEEmail != s.cfg.ACMEEmail || !sameStrings(fresh.ACMEDomains, s.cfg.ACMEDomains) {
+		rep.RestartOnly = append(rep.RestartOnly, "Webd.ACME 自动证书")
+	}
 	if fresh.Hide != s.cfg.Hide {
 		rep.RestartOnly = append(rep.RestartOnly, "Webd.Hide 隐藏窗口")
 	}

@@ -59,30 +59,28 @@ func main() {
 		fmt.Printf("webd-go: listening on %s (root: %s)\n", ln.Addr(), cfg.Root)
 		dlog("listening on %s", ln.Addr())
 	}
+	done := make(chan struct{})
 	if cfg.WebDAV {
-		cert, key := webDAVTLSFiles(cfg)
-		if (cert == "") != (key == "") {
-			fatal(fmt.Errorf("WebDAV TLS requires both Webd.WebDAV.TLSCert and Webd.WebDAV.TLSKey"))
+		manager, err := newCertManager(cfg)
+		if err != nil {
+			fatal(fmt.Errorf("WebDAV TLS: %w", err))
 		}
-		if cert != "" {
-			if _, err := os.Stat(cert); err != nil {
-				fatal(fmt.Errorf("WebDAV TLS certificate: %w", err))
-			}
-			if _, err := os.Stat(key); err != nil {
-				fatal(fmt.Errorf("WebDAV TLS private key: %w", err))
-			}
+		if manager != nil {
+			go manager.watch(done)
 		}
+		handler := srv.webDAVHandler()
 		for _, spec := range cfg.WebDAVListen {
 			ln, err := net.Listen("tcp", normalizeListen(spec))
 			if err != nil {
 				fatal(err)
 			}
-			hs := &http.Server{Handler: srv.webDAVHandler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second}
+			hs := &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second}
 			srvs = append(srvs, hs)
 			go func() {
 				var err error
-				if cert != "" {
-					err = hs.ServeTLS(ln, cert, key)
+				if manager != nil {
+					hs.TLSConfig = manager.tlsConfig()
+					err = hs.ServeTLS(ln, "", "")
 				} else {
 					err = hs.Serve(ln)
 				}
@@ -91,7 +89,7 @@ func main() {
 				}
 			}()
 			protocol := "http"
-			if cert != "" {
+			if manager != nil {
 				protocol = "https"
 			}
 			fmt.Printf("webd-go: WebDAV listening on %s://%s\n", protocol, ln.Addr())
@@ -100,6 +98,7 @@ func main() {
 	}
 
 	stop := func() {
+		close(done)
 		dlog("shutting down")
 		if srv.search != nil {
 			srv.search.stop()
