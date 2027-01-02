@@ -215,9 +215,9 @@ func (s *Server) isBanned(ip string) bool {
 
 func (s *Server) recordFail(ip string) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := time.Now()
 	if until, ok := s.bans[ip]; ok && now.Before(until) {
+		s.mu.Unlock()
 		return true
 	}
 	f := s.fails[ip]
@@ -227,9 +227,12 @@ func (s *Server) recordFail(ip string) bool {
 	f.n++
 	f.at = now
 	if f.n >= 3 {
-		s.bans[ip] = now.Add(time.Hour)
+		until := now.Add(time.Hour)
+		s.bans[ip] = until
 		delete(s.fails, ip)
 		s.saveBansLocked()
+		s.mu.Unlock()
+		s.recordAlert("web-login-ban", ip, "3 次网页登录失败，已封禁 1 小时", until)
 		dlog("ban ip %s for 1 hour (3 failed attempts)", ip)
 		return true
 	}
@@ -241,6 +244,7 @@ func (s *Server) recordFail(ip string) bool {
 			}
 		}
 	}
+	s.mu.Unlock()
 	return false
 }
 
@@ -252,9 +256,9 @@ func (s *Server) recordFail(ip string) bool {
 // (intentional — see auth and ServeHTTP).
 func (s *Server) recordBasicFail(ip string) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := time.Now()
 	if until, ok := s.bans[ip]; ok && now.Before(until) {
+		s.mu.Unlock()
 		return true
 	}
 	f := s.bfail[ip]
@@ -264,10 +268,13 @@ func (s *Server) recordBasicFail(ip string) bool {
 	f.n++
 	f.at = now
 	if f.n >= basicFailThreshold {
-		s.bans[ip] = now.Add(time.Hour)
+		until := now.Add(time.Hour)
+		s.bans[ip] = until
 		delete(s.bfail, ip)
 		delete(s.fails, ip)
 		s.saveBansLocked()
+		s.mu.Unlock()
+		s.recordAlert("basic-auth-ban", ip, fmt.Sprintf("%d 次 HTTP Basic 认证失败，已封禁 1 小时", basicFailThreshold), until)
 		dlog("ban ip %s for 1 hour (%d failed basic auth attempts)", ip, basicFailThreshold)
 		return true
 	}
@@ -279,6 +286,7 @@ func (s *Server) recordBasicFail(ip string) bool {
 			}
 		}
 	}
+	s.mu.Unlock()
 	return false
 }
 
@@ -430,6 +438,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/admin/audit":
 		s.handleAdminAudit(w, r)
+		return
+	case "/api/admin/alerts":
+		s.handleAdminAlerts(w, r)
 		return
 	case "/api/private/shares":
 		s.handlePrivateShares(w, r)

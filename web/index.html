@@ -569,7 +569,7 @@ function parseUserCSV(text){
 async function openAdminPanel() {
   const dlg = el('div','dialog');
   dlg.appendChild(el('h3','dlg-title','管理概览'));
-  const content = el('div','dlg-sub','正在读取管理数据…'); dlg.appendChild(content);
+  const content=el('div','dlg-sub','正在读取管理数据…');dlg.appendChild(content);const alertBox=el('section','admin-section');const alertTitle=el('h4','','安全告警');alertBox.appendChild(alertTitle);const alertRows=el('div','admin-rows');alertBox.appendChild(alertRows);dlg.appendChild(alertBox);
   const editTitle=el('h4','','账号与共享配置（JSON）');dlg.appendChild(editTitle);
   const hint=el('p','admin-hint','密码留空会保留现有密码；新账号必须填写密码。private 启用私人空间；trash_days 和 version_days 单位为天，0 表示不自动清理。browser_title 配置浏览器标签文字，brand_text 配置左上角文字。保存会备份当前配置文件。');dlg.appendChild(hint);
   const csvTools=el('div','dlg-actions');csvTools.style.justifyContent='flex-start';const csvImport=el('button','btn ghost','导入用户 CSV');const csvExport=el('button','btn ghost','导出用户 CSV');const csvFile=el('input');csvFile.type='file';csvFile.accept='.csv,text/csv';csvFile.hidden=true;csvTools.append(csvImport,csvExport,csvFile);dlg.appendChild(csvTools);const editor=el('textarea','admin-config');editor.spellcheck=false;dlg.appendChild(editor);
@@ -613,7 +613,7 @@ async function openAdminPanel() {
       if (!r.ok) throw new Error(r.status === 403 ? '当前账号不是管理员' : (j.error || '读取失败'));
       window.adminConfigVersion=j.config_version;
       editor.value=JSON.stringify({users:j.users.map(u=>({name:u.name,password:'',perms:u.perms})),groups:j.group_members||{},shares:j.shares.map(s=>({id:s.id,name:s.name,root:s.root})),grants:j.grants||[],admins:j.admins||[],private:!!j.private,private_quotas:j.private_quotas||{},private_grants:j.private_grants||[],trash_days:j.trash_days||0,browser_title:j.browser_title||'',brand_text:j.brand_text||'',version_days:j.version_days||{}},null,2);
-      await loadAudit();
+      await loadAudit();await loadAlerts();
       content.className = 'admin-overview'; content.innerHTML = '';
       const addSection = (title, rows) => {
         const section = el('section','admin-section');
@@ -632,6 +632,7 @@ async function openAdminPanel() {
       content.className = 'dlg-err'; content.textContent = e.message || '读取管理数据失败';
     }
   }
+  async function loadAlerts(){const r=await fetch('/api/admin/alerts',{cache:'no-store'}),j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||'告警读取失败');const pending=(j.alerts||[]).filter(x=>!x.acknowledged).length;alertTitle.textContent=`安全告警 · ${pending} 条未确认`;alertRows.innerHTML='';for(const x of (j.alerts||[]).slice(0,100)){const row=el('div','admin-row');row.appendChild(el('div','',`${new Date(x.time).toLocaleString()} · ${x.message} · IP ${x.ip} · 解封 ${new Date(x.until).toLocaleString()}${x.acknowledged?' · 已确认'+(x.acknowledged_by?'（'+x.acknowledged_by+'）':''):''}`));if(!x.acknowledged){const b=el('button','btn ghost sm','确认');b.onclick=async()=>{b.disabled=true;try{const rr=await fetch('/api/admin/alerts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:x.id})});if(!rr.ok)throw Error('确认失败');await loadAlerts()}catch(e){toast(e.message,'err');b.disabled=false}};row.appendChild(b)}alertRows.appendChild(row)}if(!j.alerts?.length)alertRows.appendChild(el('div','admin-empty','暂无安全告警'))}
   async function loadAudit(){const q=new URLSearchParams({limit:'100'});if(auditUser.value.trim())q.set('user',auditUser.value.trim());if(auditSource.value.trim())q.set('source',auditSource.value.trim());if(auditAction.value.trim())q.set('action',auditAction.value.trim());const r=await fetch('/api/admin/audit?'+q.toString(),{cache:'no-store'});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'审计读取失败');auditRows.innerHTML='';for(const x of j.records||[]){auditRows.appendChild(el('div','admin-row',`${new Date(x.time).toLocaleString()} · ${x.user||'访客'} · ${x.source} · ${x.action} · ${x.path}${x.destination?' → '+x.destination:''} · ${x.ip||''}`))}if(!j.records?.length)auditRows.appendChild(el('div','admin-empty','没有匹配的审计记录'))}
   await load();
 }

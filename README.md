@@ -154,7 +154,9 @@ Windows 10/11 在普通用户 PowerShell 中运行 [scripts/WebDAV.ps1](scripts/
 
 ### 操作审计
 
-管理员审计接口为 `GET /api/admin/audit?limit=100&user=alice&source=webdav&action=upload`，后台展示最近 100 条记录。记录写在运行账户用户缓存目录下 `webd-go/audit/`，单文件达到 16 MiB 后保留最多 3 个轮转文件；含用户、来源、动作、虚拟路径、UTC 时间和客户端 IP。日志目录不在共享根内，审计写入故障只记录服务器日志，不会回滚已完成的文件操作。
+管理员审计接口为 `GET /api/admin/audit?limit=100&user=alice&source=webdav&action=upload`，后台展示最近 100 条记录并可按用户、来源和操作筛选。记录写在运行账户用户缓存目录下 `webd-go/audit/`，单文件达到 16 MiB 后保留最多 3 个轮转文件；含用户、来源、动作、虚拟路径、UTC 时间和客户端 IP。日志目录不在共享根内，审计写入故障只记录服务器日志，不会回滚已完成的文件操作。
+
+管理员后台还会显示安全告警。网页登录失败达到封禁阈值或错误 Basic Auth 达到阈值时，告警文件 `alerts.jsonl` 记录事件类别、IP、时间、封禁截止时间，不记录密码；管理员可在后台确认。告警与审计共用运行账户缓存目录，当前不向邮件、Webhook 或外部服务发送通知。
 
 开启 `Webd.VersionDays <共享ID或root> <保留天数>` 后，`.webd-versions` 中每个快照文件名都可直接识别 UTC 原文件修改时间、来源（`web` 或 `webdav`）、原始虚拟路径和随机版本 ID，格式为 `YYYYMMDDTHHMMSS.nnnnnnnnnZ__来源__路径__ID`。路径用 `__` 分隔目录；文件名中的 `_` 和 Windows 禁止字符使用 `%HH` 可逆编码，中文、空格保持明文。旁边的 `.json` sidecar 记录完整精度和文件大小；文件名日期是被归档文件的原始修改时间，快照创建时间另存 `created`。`GET /api/versions?path=...` 返回 `name`、`path`、`modified`、`source`、`created`、`size` 及兼容恢复用的 `id`。历史记录只在覆盖/恢复前创建，新的上传会显示其来源。
 
