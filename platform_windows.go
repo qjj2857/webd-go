@@ -298,6 +298,8 @@ var (
 	procPolyline      = gdi32.NewProc("Polyline")
 	procPolygon       = gdi32.NewProc("Polygon")
 	procMessageBox    = user32.NewProc("MessageBoxW")
+	procPeekMsg       = user32.NewProc("PeekMessageW")
+	procGetConsoleWin = kernel32.NewProc("GetConsoleWindow")
 
 	guiHWnd                      uintptr
 	guiURL                       string
@@ -453,6 +455,19 @@ func guiRaiseBrowser() {
 	if guiFocusExe = guiBrowserExe(); guiFocusExe != "" {
 		procEnumWin.Call(guiEnumCb, 0)
 	}
+}
+
+func showFatalMessage(err error) {
+	if err == nil || len(os.Args) > 1 && os.Args[1] == "-service-run" {
+		return
+	}
+	if h, _, _ := procGetConsoleWin.Call(); h != 0 {
+		return
+	}
+	msg := "webd-go 启动失败：\n\n" + err.Error()
+	procMessageBox.Call(0,
+		uintptr(unsafe.Pointer(utf16(msg))),
+		uintptr(unsafe.Pointer(utf16("webd-go"))), 0x10)
 }
 
 func openURL(url string) {

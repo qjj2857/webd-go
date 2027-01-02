@@ -177,3 +177,24 @@ func TestTransientACMEErrorDetection(t *testing.T) {
 		t.Fatal("ACME HTTP client timeout too short")
 	}
 }
+
+func TestLoadCertManagerDoesNotIssueNetworkCertificate(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{
+		Path: filepath.Join(dir, "web-go.conf"), Root: t.TempDir(), WebDAV: true,
+		ACMEDomains: []string{"dav.example.com"}, ACMEEmail: "ops@example.com",
+		ACMEStaging: true, ACMEAgree: true,
+	}
+	t.Setenv("WEBD_ALI_ACCESS_KEY_ID", "")
+	t.Setenv("WEBD_ALI_ACCESS_KEY_SECRET", "")
+	m, err := loadCertManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m == nil || m.active.Load() != nil {
+		t.Fatalf("loadCertManager should return a pending manager: %#v", m)
+	}
+	if _, err = newCertManager(cfg); err == nil || !bytes.Contains([]byte(err.Error()), []byte("missing AliDNS")) {
+		t.Fatalf("newCertManager should still attempt issuance: %v", err)
+	}
+}

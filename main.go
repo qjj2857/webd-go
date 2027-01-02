@@ -13,7 +13,11 @@ import (
 	"time"
 )
 
-func fatal(err error) { fmt.Fprintln(os.Stderr, "webd-go:", err); os.Exit(1) }
+func fatal(err error) {
+	fmt.Fprintln(os.Stderr, "webd-go:", err)
+	showFatalMessage(err)
+	os.Exit(1)
+}
 func main() {
 	if command, ok, err := parseServiceArgs(os.Args[1:]); ok {
 		if err == nil {
@@ -69,13 +73,19 @@ func runServer(cfg *Config, runUI func(*Server, func())) error {
 	var manager *certManager
 	var err error
 	if cfg.Protocol == "https" || cfg.Protocol == "" && cfg.WebDAV {
-		manager, err = newCertManager(cfg)
+		manager, err = loadCertManager(cfg)
 		if err != nil {
 			dlog("TLS certificate setup failed: %v", err)
 			return fmt.Errorf("TLS certificate setup: %w", err)
 		}
 		if cfg.Protocol == "https" && manager == nil {
 			return fmt.Errorf("Webd.Protocol https requires a TLS certificate or ACME configuration")
+		}
+		if manager != nil && manager.active.Load() == nil {
+			if err = issueInitialCertificateStartup(manager); err != nil {
+				dlog("TLS certificate setup failed: %v", err)
+				return fmt.Errorf("TLS certificate setup: %w", err)
+			}
 		}
 		if manager != nil {
 			go manager.watch(done)

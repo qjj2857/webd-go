@@ -298,6 +298,16 @@ func obtainAliyunCertificate(m *certManager) (*certificate.Resource, error) {
 }
 
 func newCertManager(cfg *Config) (*certManager, error) {
+	return newCertManagerMode(cfg, true)
+}
+
+// loadCertManager loads manual certificates or cached ACME state without
+// initiating network issuance.
+func loadCertManager(cfg *Config) (*certManager, error) {
+	return newCertManagerMode(cfg, false)
+}
+
+func newCertManagerMode(cfg *Config, issueNow bool) (*certManager, error) {
 	m := &certManager{cfg: cfg, issue: obtainAliyunCertificate}
 	if len(cfg.ACMEDomains) == 0 {
 		cert, key := webDAVTLSFiles(cfg)
@@ -339,21 +349,33 @@ func newCertManager(cfg *Config) (*certManager, error) {
 	if err = m.load(); err != nil {
 		return nil, err
 	}
-	if m.active.Load() == nil {
-		for attempt := 1; attempt <= 3; attempt++ {
-			err = m.refresh()
-			if err == nil {
-				break
-			}
-			if attempt == 3 || !transientACMEError(err) {
-				return nil, err
-			}
-			dlog("TLS certificate issuance attempt %d/3 failed: %v; retrying in %ds", attempt, err, attempt*5)
-			time.Sleep(time.Duration(attempt*5) * time.Second)
+	if m.active.Load() == nil && issueNow {
+		if err = issueInitialCertificate(m, nil); err != nil {
+			return nil, err
 		}
 	}
 	return m, nil
 }
+func issueInitialCertificate(m *certManager, notify func(string)) error {
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		err = m.refresh()
+		if err == nil {
+			return nil
+		}
+		if attempt == 3 || !transientACMEError(err) {
+			return err
+		}
+		msg := fmt.Sprintf("TLS certificate issuance attempt %d/3 failed: %v; retrying in %ds", attempt, err, attempt*5)
+		dlog("%s", msg)
+		if notify != nil {
+			notify(msg)
+		}
+		time.Sleep(time.Duration(attempt*5) * time.Second)
+	}
+	return err
+}
+
 func (m *certManager) manual(cert, key string) error {
 	pair, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {

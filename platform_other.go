@@ -14,3 +14,5 @@ func runPlatform(cfg *Config, s *Server, urls []string, stop func()) {
 	<-sig
 	stop()
 }
+
+func showFatalMessage(error) {}
