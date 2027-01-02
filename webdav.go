@@ -35,6 +35,20 @@ func (s *Server) webDAVHandler() http.Handler {
 		},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if debugEnabled() {
+			info := &debugReqInfo{}
+			r = r.WithContext(context.WithValue(r.Context(), debugReqKey{}, info))
+			lw := &logWriter{ResponseWriter: w}
+			w = lw
+			start := time.Now()
+			defer func() {
+				st := lw.status
+				if st == 0 {
+					st = 200
+				}
+				dlog("%s %s %s -> %d %dB user=%q perms=%s %s [webdav]", clientIP(r), r.Method, r.URL.RequestURI(), st, lw.bytes, info.user, info.perms.String(), time.Since(start).Round(time.Millisecond))
+			}()
+		}
 		if s.isBanned(clientIP(r)) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return

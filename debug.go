@@ -19,6 +19,25 @@ var (
 	debugFile *os.File
 )
 
+// debugReqInfo captures the authenticated identity for the request log line.
+// It is only attached to requests while debug logging is enabled.
+type debugReqInfo struct {
+	user  string
+	perms Perm
+}
+
+type debugReqKey struct{}
+
+func debugSetIdentity(r *http.Request, perms Perm, user string) {
+	if r == nil {
+		return
+	}
+	if info, ok := r.Context().Value(debugReqKey{}).(*debugReqInfo); ok {
+		info.user = user
+		info.perms = perms
+	}
+}
+
 // configureDebug enables or disables debug logging. When enabled it opens
 // webd.log next to the config file (append mode); the console build also
 // mirrors output to stderr. Calling it with the current state is a no-op.
@@ -52,7 +71,7 @@ func configureDebug(enabled bool, confPath string) {
 
 // initDebug opens webd.log at startup when debug mode is configured.
 func initDebug(cfg *Config) {
-	configureDebug(cfg.Debug, cfg.Path)
+	configureDebug(cfg.Debug, configDiskPath(cfg))
 }
 
 func debugEnabled() bool {

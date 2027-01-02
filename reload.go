@@ -208,7 +208,7 @@ func (s *Server) ReloadConfig() (ReloadReport, error) {
 	}
 	s.mu.Unlock()
 
-	configureDebug(lc.debug, s.cfg.Path)
+	configureDebug(lc.debug, configDiskPath(s.cfg))
 
 	rep := ReloadReport{
 		Users:           len(lc.users),

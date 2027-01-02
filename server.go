@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
@@ -339,6 +340,8 @@ func (s *Server) saveBansLocked() {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if debugEnabled() {
+		info := &debugReqInfo{}
+		r = r.WithContext(context.WithValue(r.Context(), debugReqKey{}, info))
 		lw := &logWriter{ResponseWriter: w}
 		w = lw
 		start := time.Now()
@@ -347,7 +350,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if st == 0 {
 				st = 200
 			}
-			dlog("%s %s %s -> %d %dB %s", clientIP(r), r.Method, r.URL.RequestURI(), st, lw.bytes, time.Since(start).Round(time.Millisecond))
+			dlog("%s %s %s -> %d %dB user=%q perms=%s %s", clientIP(r), r.Method, r.URL.RequestURI(), st, lw.bytes, info.user, info.perms.String(), time.Since(start).Round(time.Millisecond))
 		}()
 	}
 	// Security policy (INTENTIONAL — do not "fix" this into counting anonymous
@@ -573,7 +576,8 @@ func passEqual(a, b string) bool {
 //     login and Basic failure counters.
 //   - When no Webd.User is configured, any Authorization header is ignored and
 //     the request falls through to guest permissions.
-func (s *Server) auth(r *http.Request) (Perm, string, bool, bool) {
+func (s *Server) auth(r *http.Request) (perm Perm, user string, logged, failed bool) {
+	defer func() { debugSetIdentity(r, perm, user) }()
 	lc := s.liveCfg()
 	if name, pass, ok := r.BasicAuth(); ok && len(lc.users) > 0 {
 		for _, u := range lc.users {

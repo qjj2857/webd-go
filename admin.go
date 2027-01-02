@@ -16,16 +16,19 @@ import (
 )
 
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (string, bool) {
-	_, user, logged, failed := s.auth(r)
+	perm, user, logged, failed := s.auth(r)
 	if failed || !logged || user == "" {
+		dlog("admin denied: user=%q logged=%v %s %s ip=%s", user, logged, r.Method, r.URL.Path, clientIP(r))
 		http.Error(w, "unauthorized", 401)
 		return "", false
 	}
 	for _, name := range s.liveCfg().admins {
 		if name == user {
+			dlog("admin allowed: user=%s perms=%s %s %s ip=%s", user, perm.String(), r.Method, r.URL.Path, clientIP(r))
 			return user, true
 		}
 	}
+	dlog("admin forbidden: user=%s perms=%s %s %s ip=%s", user, perm.String(), r.Method, r.URL.Path, clientIP(r))
 	http.Error(w, "forbidden", 403)
 	return "", false
 }
